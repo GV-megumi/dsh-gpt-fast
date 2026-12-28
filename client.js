@@ -5,8 +5,8 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const policy = createPolicy();
-    const { choice, manualChoice, routeEndpoint } = policy;
-    const { channelState, rootStatus, watchRoutes } = createClientState(policy);
+    const { choice, manualChoice } = policy;
+    const { providerState, channelState, rootStatus, watchRoutes } = createClientState(policy);
     const NS = 'dsh-gpt-fast';
     const PI = 'llm-pi-ai';
     const messages = {
@@ -129,12 +129,21 @@ window.__ModuleLoader__.load({
       const settings = ctx.configForms.describe();
       const directory = watchRoutes(ctx, settings);
 
-      function useFast({ sessionId, useSession, useSessions }, provider, model) {
+      function useSettings() {
         const state = useSource(form);
         const mirror = useSource(settings);
         const routes = useSource(directory);
+        // Do not act on a button rendered just before an invalidation. The
+        // Settings revision alone cannot detect a changed provider directory.
+        const current = () => form.getSnapshot() === state && settings.getSnapshot() === mirror
+          && directory.getSnapshot() === routes;
+        return { state, mirror, routes, current };
+      }
+
+      function useFast({ sessionId, useSession, useSessions }, provider, model) {
+        const { state, mirror, routes, current } = useSettings();
         const resolved = channelState(state, mirror, routes, provider, model);
-        // A stale grant can only be used for a revision-checked opt-out.
+        // Failed reads never turn on the bolt. Only a verified grant can be disabled.
         const channel = resolved.channel ?? resolved.saved;
         const key = useSessionKey(provider, sessionId);
         const own = choice(resolved.channel, key);
@@ -166,12 +175,12 @@ window.__ModuleLoader__.load({
           unknown = { loading, retry: rootState === 'error' ? refresh : undefined };
         }
         const checked = !unknown && (own ?? (choice(source, sourceKey) === true));
-        return { state, channel, key, checked, child, follows, unknown };
+        return { state, current, channel, key, checked, child, follows, unknown };
       }
 
       // All changes go through the host's revision-checked Settings queue.
       // Apply a single path op, not a replacement of another channel's state.
-      function Control({ t, provider, state, checked, change, menu, locked, reason, reportFailure, child, follows, reset, unknown }) {
+      function Control({ t, provider, state, current, checked, change, menu, locked, reason, reportFailure, child, follows, reset, unknown }) {
         const [pending, setPending] = React.useState(false);
         const [failed, setFailed] = React.useState(false);
         const busy = React.useRef(false);
@@ -188,7 +197,7 @@ window.__ModuleLoader__.load({
           try {
             const path = ['channels', provider];
             const op = value ? { op: 'set', path, value } : { op: 'unset', path };
-            if (!await form.mutate([op], state.revision)) throw new Error('Settings refused');
+            if (!current() || !await form.mutate([op], state.revision)) throw new Error('Settings refused');
           } catch {
             setFailed(true);
             reportFailure?.(t('failed'));
@@ -218,25 +227,20 @@ window.__ModuleLoader__.load({
       }
 
       function ProviderCard({ provider: row, configured, t }) {
-        const state = useSource(form);
-        const mirror = useSource(settings);
-        const routes = useSource(directory);
+        const { state, mirror, routes, current } = useSettings();
         if (!configured) return null;
-        if (mirror.error != null || routes.status === 'error') {
+        const provider = row.provider;
+        const { row: live, failed, supported, grant } = providerState(state, mirror, routes, provider);
+        if (failed) {
           return h('div', { className: 'gpt-fast-provider' }, h('style', null, style), h('button', {
             type: 'button', className: 'gpt-fast-control gpt-fast-card', onClick: directory.retry,
           }, t('retry')));
         }
-        if (state.status !== 'ready' || routes.status !== 'ready' || state.revision < routes.revision) return null;
-        const provider = row.provider;
-        const live = routes.rows.get(provider);
         if (!live || live.settingsNs !== row.settingsNs || JSON.stringify(row.settingsPath) !== JSON.stringify(live.settingsPath)) return null;
-        const checked = Object.hasOwn(state.value.channels, provider)
-          && state.value.channels[provider].namespace === row.settingsNs;
-        const supported = routeEndpoint(live, row.settingsNs, mirror.view?.namespaces);
+        const checked = !!grant;
         if (!supported && !checked) return null;
         return h('div', { className: 'gpt-fast-provider', key: provider },
-          h(Control, { t, provider, state, checked,
+          h(Control, { t, provider, state, current, checked,
             change: checked ? null : { namespace: row.settingsNs, sessions: [] } }));
       }
 
@@ -244,14 +248,18 @@ window.__ModuleLoader__.load({
         const { directory, sessionId, locked, reportFailure, t } = props;
         const selection = useSource(directory);
         const { provider, model } = selection.current || {};
-        const { state, channel, key, checked, child, follows, unknown } = useFast(props, provider, model);
+        const { state, current, channel, key, checked, child, follows, unknown } = useFast(props, provider, model);
         if (!channel && !unknown) return null;
-        const nextChoice = !unknown && !checked;
-        return h(Control, { key: JSON.stringify([provider, sessionId]), t, provider, state, checked, menu: true, child, follows, unknown,
+        const target = child ? 'child' : 'chat';
+        const action = unknown || checked ? 'disable' : 'enable';
+        // Changing this chat's selected model need not change the global directory.
+        const selectionCurrent = () => current() && directory.getSnapshot() === selection;
+        return h(Control, { key: JSON.stringify([provider, sessionId]), t, provider, state, current: selectionCurrent,
+          checked, menu: true, child, follows, unknown,
           locked: locked || !key || selection.routable !== true || !!selection.pending,
           reason: key === null ? t('insecure') : undefined, reportFailure,
-          change: channel && key && manualChoice(channel, key, nextChoice, child),
-          reset: child && !follows && !unknown ? manualChoice(channel, key, undefined, true) : undefined });
+          change: channel && key && manualChoice(channel, { key, target, action }),
+          reset: child && !follows && !unknown ? manualChoice(channel, { key, target, action: 'follow' }) : undefined });
       }
 
       function ActiveMark(props) {

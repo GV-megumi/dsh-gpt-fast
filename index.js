@@ -16,23 +16,53 @@ export const Config = z.object({
   })).default({}).volatile(),
 });
 
-// Same route names can be supplied by different rows. Trust the active row,
-// not a stale permission for a row it replaced. Never cache credentials.
+// pi-ai rebuilds its adapter snapshot from the immutable providers dictionary.
+// A volatile edit replaces it BEFORE settings notifications, even for a change
+// of credential reference alone. Compare identity only; never read a key.
+function routeSource(ctx, row) {
+  let owner;
+  for (const entry of ctx.get('loader')?.entries() ?? []) {
+    if (entry.options.id !== row.settingsNs || !entry.fiber) continue;
+    if (owner) return; // ambiguous namespace
+    owner = entry;
+  }
+  if (!owner || !Array.isArray(row.settingsPath)) return;
+  if (!row.settingsPath.length) {
+    // The native standalone row updates its registration from this config.
+    // Custom registrars can replace credentials without changing their row.
+    if (owner.options.name !== '@deepseek-ai/dsh-llm-pi-ai/provider') return;
+    return owner.options.config;
+  }
+  return owner.fiber.effectiveConfig?.providers?.get()?.[row.provider];
+}
+
+// A valid grant yields an opaque permit, stable only while the underlying
+// route is unchanged. Cache no credential values or strong profile references.
 export function routeGuard(ctx) {
   const decisions = new Map();
-  for (const event of ['settings/document-updated', 'loader/volatile-update', 'llm/adapters-updated', 'llm/models-updated']) {
+  for (const event of ['llm/adapters-updated', 'credentials/reference-updated', 'credentials/record-updated']) {
     ctx.on(event, () => decisions.clear());
   }
+  ctx.on('llm/models-updated', provider => decisions.delete(provider));
+  ctx.on('settings/document-updated', namespace => {
+    for (const [provider, decision] of decisions) {
+      if (!namespace || decision.namespace === namespace) decisions.delete(provider);
+    }
+  });
   return (provider, namespace, expected) => {
     if (!ctx.llm.listProviders().some(row => row.id === provider)) return false;
     const row = ctx.llm.listConfigurableProviders().find(item => item?.provider === provider);
     if (!row || row.error || row.settingsNs !== namespace) return false;
-    const key = JSON.stringify([namespace, row.settingsPath, provider, row.defaultBaseURL]);
-    if (!decisions.has(key)) {
-      decisions.set(key, routeEndpoint(row, namespace, ctx.settings.describe({ redactSecrets: true })));
+    const source = routeSource(ctx, row);
+    if (!source || typeof source !== 'object') return false;
+    const address = JSON.stringify([row.settingsPath, row.defaultBaseURL]);
+    let decision = decisions.get(provider);
+    if (!decision || decision.source.deref() !== source || decision.namespace !== namespace || decision.address !== address) {
+      const endpoint = routeEndpoint(row, namespace, ctx.settings.describe({ redactSecrets: true }));
+      decision = { namespace, address, endpoint, source: new WeakRef(source), permit: Symbol() };
+      decisions.set(provider, decision);
     }
-    const endpoint = decisions.get(key);
-    return !!endpoint && (expected === undefined || endpoint === expected);
+    return !!decision.endpoint && (expected === undefined || decision.endpoint === expected) && decision.permit;
   };
 }
 

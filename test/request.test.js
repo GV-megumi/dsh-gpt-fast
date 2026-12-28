@@ -32,9 +32,12 @@ function fixture(t) {
     channels: { [provider]: { namespace, sessions: [key] } },
     row: { provider, settingsNs: namespace, settingsPath: ['providers', provider] },
     profile: { api: 'openai-responses', baseURL },
-    services: { loader: { entries: () => [entry] } },
+    services: { loader: { entries: () => [entry, owner] } },
     otherProfiles: {},
   };
+  const owner = { options: { id: namespace }, fiber: { effectiveConfig: {
+    providers: { get: () => ({ [provider]: state.profile, ...state.otherProfiles }) },
+  } } };
   const ctx = {
     get: name => state.services[name],
     on(name, listener) {
@@ -277,6 +280,41 @@ test('do not authorize an earlier prepared address, even when metadata and fetch
   assert.equal(tier(await send({ meta: { baseURL: old }, address: old + '/responses' })), 'priority');
 });
 
+test('enabling Fast after preparation never upgrades an outstanding request, including inherited choices', async t => {
+  for (const id of [sessionId, 'child']) {
+    const { state, hooks, prepare, runtime, ask } = tree(t);
+    const input = loopRequest({ sessionId: id });
+    const proposal = { provider, model };
+    state.channels[provider].sessions = [];
+    assert.equal(await hooks['agent/request']({ agent: { id }, signal: input.signal }, async () => proposal), proposal);
+    state.channels[provider].sessions = [key];
+    const output = hooks['llm/stream'](input, async function* () {
+      prepare(input);
+      yield runtime.fetch(url, post);
+    });
+    assert.equal((await Array.fromAsync(output))[0], post);
+    assert.equal(tier(await ask(id)), 'priority');
+  }
+});
+
+test('in-place provider or credential changes invalidate only the pending attempt, including before fetch', async t => {
+  for (const [event, ...args] of [['settings/document-updated', namespace, 3],
+    ['credentials/reference-updated', 'TEST_FIXTURE'], ['credentials/record-updated', 'fixture']]) {
+    for (const stage of ['prepared', 'headers']) {
+      const { hooks, prepare, runtime, send } = fixture(t);
+      await hooks['agent/request']({ agent: { id: sessionId }, signal: request.signal }, async () => ({ provider, model }));
+      if (stage === 'prepared') hooks[event]?.(...args);
+      const pair = hooks['llm/stream'](request, async function* () {
+        prepare();
+        if (stage === 'headers') hooks[event]?.(...args);
+        yield runtime.fetch(url, post);
+      });
+      assert.equal((await Array.fromAsync(pair))[0], post, `${event} at ${stage}`);
+      assert.equal(tier(await send()), 'priority');
+    }
+  }
+});
+
 test('revocation, route withdrawal and namespace changes during a stream take effect before fetch', async t => {
   for (const change of [state => { state.channels = {}; }, state => { state.dormant = true; },
     state => { state.row.settingsNs = 'shadow'; }]) {
@@ -322,20 +360,29 @@ test('validate current row ownership and protocol; settings failures preserve no
     hooks['settings/document-updated'](namespace, 2);
     assert.equal(await send(), post);
   }
-  state.profile.api = 'openai-responses';
-  hooks['loader/volatile-update']();
+  state.profile = { ...state.profile, api: 'openai-responses' };
   assert.equal(tier(await send()), 'priority');
   state.row = null;
   assert.equal(await send(), post);
 });
 
 test('only the built-in OpenAI provider can inherit the catalog protocol', () => {
-  const allowed = routeGuard({ on() {}, llm: { listProviders: () => [{ id: 'openai' }, { id: 'other' }], listConfigurableProviders: () => [
+  const row = { options: { id: 'row', name: '@deepseek-ai/dsh-llm-pi-ai/provider', config: {} }, fiber: {} };
+  const allowed = routeGuard({ on() {}, get: () => ({ entries: () => [row] }),
+    llm: { listProviders: () => [{ id: 'openai' }, { id: 'other' }], listConfigurableProviders: () => [
     { provider: 'openai', settingsNs: 'row', settingsPath: [], defaultBaseURL: 'https://api.openai.com/v1' },
     { provider: 'other', settingsNs: 'row', settingsPath: [] },
   ] }, settings: { describe: () => [{ ns: 'row', value: {} }] } });
-  assert.equal(allowed('openai', 'row'), true);
+  const permit = allowed('openai', 'row');
+  assert.ok(permit);
+  assert.equal(allowed('openai', 'row'), permit);
+  row.options.config = {};
+  assert.notEqual(allowed('openai', 'row'), permit);
   assert.equal(allowed('other', 'row'), false);
+  // A custom registrar can silently change its route without changing the
+  // loader row. Its config identity cannot vouch for the prepared request.
+  row.options.name = 'example-dynamic-registrar';
+  assert.equal(allowed('openai', 'row'), false);
 });
 
 test('skip missing or mismatched adapter metadata and other endpoints', async t => {

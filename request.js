@@ -32,7 +32,7 @@ function followsRoot(ctx, channels, sessionId, routeAllowed) {
   return choice(channel, sessionKey(provider, root.id)) === true && routeAllowed(provider, channel.namespace);
 }
 
-function optedIn(ctx, channels, request, routeAllowed) {
+function permitFor(ctx, channels, request, routeAllowed) {
   const { provider, sessionId, model, purpose, signal, endpoint } = request;
   if (!sessionId || !provider || purpose != null || !/^gpt-/i.test(model) || !signal || signal.aborted) return false;
   if (!Object.hasOwn(channels, provider)) return false;
@@ -116,30 +116,39 @@ function inScope(scope, call, next) {
 export function installPriority(ctx, channels, routeAllowed, runtime = globalThis) {
   const scope = new AsyncLocalStorage();
   let isLoop;
-  // agent/request precedes prepareCall. The adapter can keep a withdrawn
-  // provider's credentials even if its replacement uses the same URL. Reject
-  // an attempt spanning a directory change, without touching the proposal.
+  // The resolved proposal is the last boundary before native prepareCall().
+  // Start every step/retry with no permit, including when it reuses a signal.
   const attempts = new WeakMap();
-  let generation = 0;
-  ctx.on('llm/adapters-updated', () => { generation++; });
   ctx.on('agent/request', ({ agent, signal }, next) => {
-    if (agent?.id && signal && typeof signal === 'object') attempts.set(signal, { sessionId: agent.id, generation });
-    return next();
+    if (!signal || typeof signal !== 'object') return next();
+    const attempt = { sessionId: agent?.id };
+    attempts.set(signal, attempt);
+    function remember(proposal) {
+      try {
+        attempt.provider = proposal.provider;
+        attempt.model = proposal.model;
+        attempt.permit = permitFor(ctx, channels(), { ...attempt, signal }, routeAllowed);
+      } catch { /* Never veto a native request when configuration is unavailable. */ }
+      return proposal;
+    }
+    const result = next();
+    return typeof result?.then === 'function' ? result.then(remember) : remember(result);
   }, { prepend: true });
   ctx.on('llm/stream', (request, next) => {
-    let enabled = false;
+    let permit;
     try {
       isLoop ??= loopChecker(ctx);
       const attempt = attempts.get(request.signal);
-      enabled = attempt?.generation === generation && attempt.sessionId === request.sessionId
-        && isLoop?.(request) === true && optedIn(ctx, channels(), request, routeAllowed);
+      if (attempt?.permit && attempt.sessionId === request.sessionId && attempt.provider === request.provider
+          && attempt.model === request.model && isLoop?.(request) === true
+          && permitFor(ctx, channels(), request, routeAllowed) === attempt.permit) permit = attempt.permit;
     } catch { /* Unavailable settings or live owner: preserve native handling. */ }
-    if (!enabled) {
+    if (!permit) {
       // Also isolate nested auxiliary streams started by another listener.
       return scope.getStore() ? inScope(scope, undefined, next) : next();
     }
     const { provider, sessionId, model, signal } = request;
-    return inScope(scope, { provider, sessionId, model, signal, generation }, next);
+    return inScope(scope, { provider, sessionId, model, signal, permit }, next);
   });
 
   ctx.on('llm-pi-ai/request-headers', (request, _headers, next) => {
@@ -158,11 +167,11 @@ export function installPriority(ctx, channels, routeAllowed, runtime = globalThi
     let active = true;
     function fastFetch(...args) {
       const call = active && scope.getStore();
-      if (call?.endpoint && call.generation === generation && !call.signal.aborted) {
+      if (call?.endpoint && !call.signal.aborted) {
         try {
           // The adapter freezes its own snapshot in prepareCall(), potentially
           // before a route swap. Compare that exact destination to the live grant.
-          const changed = optedIn(ctx, channels(), call, routeAllowed) && withPriority(args[0], args[1], call);
+          const changed = permitFor(ctx, channels(), call, routeAllowed) === call.permit && withPriority(args[0], args[1], call);
           if (changed) args[1] = changed;
         } catch { /* Malformed/unsupported input: preserve native handling. */ }
       }

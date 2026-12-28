@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-fast",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Choose priority processing for GPT chats and their local subagents in the native DeepSeek Harness model menu.",
   "author": "GV-megumi",
   "license": "MIT",

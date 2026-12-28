@@ -5,7 +5,7 @@ import { createPolicy } from '../policy.js';
 import { createClientState } from '../client-state.js';
 
 const policy = createPolicy();
-const { channelState, rootStatus, watchRoutes } = createClientState(policy);
+const { providerState, channelState, rootStatus, watchRoutes } = createClientState(policy);
 const provider = 'gpt-route', model = 'gpt-6.3-astra', ns = 'llm-pi-ai';
 const active = { provider, settingsNs: ns, settingsPath: ['providers', provider] };
 const overlay = { provider, settingsNs: 'other', settingsPath: [] };
@@ -29,16 +29,44 @@ test('a shadow row cannot expose the original grant, even if both profiles still
 });
 
 test('a ready settings mirror with an error offers recovery, not a stale Fast state', () => {
-  for (const [settings, directory] of [[{ ...mirror, error: 'offline' }, routes(active)], [mirror, { status: 'error' }]]) {
-    const result = channelState(form, settings, directory, provider, model);
-    assert.equal(result.failed, true);
-    assert.equal(result.channel, undefined);
-    assert.equal(policy.choice(result.channel, 'main'), undefined);
-    assert.equal(policy.choice(policy.manualChoice(result.saved, 'child', false, true), 'child'), false);
-    assert.equal(result.saved.newChats, true);
-  }
+  const result = channelState(form, { ...mirror, error: 'offline' }, routes(active), provider, model);
+  assert.equal(result.failed, true);
+  assert.equal(result.channel, undefined);
+  assert.equal(policy.choice(result.channel, 'main'), undefined);
+  const off = policy.manualChoice(result.saved, { key: 'child', target: 'child', action: 'disable' });
+  assert.equal(policy.choice(off, 'child'), false);
+  assert.equal(off.newChats, true);
+  assert.equal(result.saved.newChats, true);
   assert.deepEqual(channelState(form, mirror, { status: 'loading' }, provider, model), {});
   assert.equal(channelState(form, mirror, routes(active), provider, model).channel, grant);
+});
+
+test('failed refresh never offers an opt-out against a shadowed, stale or unverifiable grant', () => {
+  const error = { ...mirror, error: 'timeout' };
+  for (const directory of [routes(overlay), routes(undefined), routes({ ...active, error: 'invalid' }),
+    routes({ ...active, settingsPath: ['providers', 'wrong'] }), { status: 'error' }, { status: 'loading' },
+    { ...routes(active), revision: 7 }]) {
+    const result = channelState({ ...form, revision: 6 }, error, directory, provider, model);
+    assert.equal(result.failed, true);
+    assert.equal(result.channel ?? result.saved, undefined, 'retry only, never mutate a stale grant');
+  }
+  const missing = channelState(form, mirror, { status: 'error' }, provider, model);
+  assert.equal(missing.failed, true);
+  assert.equal(missing.saved, undefined);
+});
+
+test('provider editor and model menu require the same live, current snapshots', () => {
+  const ready = { ...form, revision: 9 };
+  const directory = { ...routes(active), revision: 9 };
+  for (const [settings, hints] of [[{ ...mirror, status: 'idle' }, directory],
+    [mirror, { ...directory, revision: 10 }], [mirror, { status: 'loading' }],
+    [mirror, routes({ ...active, provider: 'another' })]]) {
+    assert.deepEqual(providerState(ready, settings, hints, provider), {});
+    assert.deepEqual(channelState(ready, settings, hints, provider, model), {});
+  }
+  assert.equal(providerState(ready, mirror, directory, provider).grant, grant);
+  assert.equal(channelState(ready, mirror, directory, provider, model).channel, grant);
+  assert.equal(providerState(ready, mirror, routes(overlay), provider).grant, undefined);
 });
 
 test('cached root selection does not light the bolt during failure or retry', () => {

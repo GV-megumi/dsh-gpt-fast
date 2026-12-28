@@ -9,12 +9,16 @@ export function createPolicy() {
 
   // Only a manual main-chat change sets the next-chat default. In particular
   // this flag is never a fallback for an unknown session fingerprint.
-  function manualChoice(channel, key, enabled, child) {
+  function manualChoice(channel, { key, target, action }) {
+    const follow = target === 'child' && action === 'follow';
+    if (!key || !['chat', 'child'].includes(target) || (!follow && !['enable', 'disable'].includes(action))) {
+      throw new TypeError('Invalid Fast choice');
+    }
     const sessions = (channel.sessions ?? []).filter(item => item !== key);
     const excluded = (channel.excluded ?? []).filter(item => item !== key);
-    if (enabled === true) sessions.push(key);
-    if (child && enabled === false) excluded.push(key);
-    return { ...channel, sessions, excluded, ...(child ? {} : { newChats: enabled === true }) };
+    if (action === 'enable') sessions.push(key);
+    if (target === 'child' && action === 'disable') excluded.push(key);
+    return { ...channel, sessions, excluded, ...(target === 'chat' ? { newChats: action === 'enable' } : {}) };
   }
 
   function responsesEndpoint(baseURL) {

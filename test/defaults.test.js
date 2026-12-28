@@ -32,8 +32,8 @@ function fixture(channels = { a: base, b: base }) {
   function start(id, source = 'startup', patch = {}, signal) {
     return announce({ source, signal, agent: { id, session: { header: { id, isSeeded: false, ...patch } } } });
   }
-  function click(id, value, provider = 'a', child = false) {
-    state.raw.channels[provider] = manualChoice(current()[provider], sessionKey(provider, id), value, child);
+  function click(id, action, provider = 'a', target = 'chat') {
+    state.raw.channels[provider] = manualChoice(current()[provider], { key: sessionKey(provider, id), action, target });
   }
   const read = (id, provider = 'a') => choice(current()[provider], sessionKey(provider, id));
   return { state, start, click, read, current };
@@ -44,13 +44,13 @@ test('1 on → new 3 on → visit 2 off → new 4 on → 4 off → new 5 off, in
   await first.start('1');
   await first.start('2');
   assert.equal(first.state.writes, 0);
-  first.click('1', true);
+  first.click('1', 'enable');
   await first.start('3');
   await first.start('2', 'resume');
   const { start, read, click, current, state } = fixture(JSON.parse(JSON.stringify(first.state.raw.channels)));
   await start('4');
   assert.deepEqual(['1', '2', '3', '4'].map(id => !!read(id)), [true, false, true, true]);
-  click('4', false);
+  click('4', 'disable');
   await start('5');
   await start('3', 'resume');
   assert.deepEqual(['1', '2', '3', '4', '5'].map(id => !!read(id)), [true, false, true, false, false]);
@@ -65,11 +65,11 @@ test('default is per provider, never inferred from existing grants, children or 
   await start('fresh');
   assert.equal(read('old'), true);
   assert.equal(read('fresh'), undefined);
-  click('old', true, 'b');
-  click('child', true, 'a', true);
-  click('child', false, 'b', true);
+  click('old', 'enable', 'b');
+  click('child', 'enable', 'a', 'child');
+  click('child', 'disable', 'b', 'child');
   assert.equal(read('child', 'b'), false);
-  click('child', undefined, 'b', true);
+  click('child', 'follow', 'b', 'child');
   assert.equal(read('child', 'b'), undefined);
   assert.equal(current().a.newChats, false);
   assert.equal(current().b.newChats, true);
@@ -89,7 +89,7 @@ test('default is per provider, never inferred from existing grants, children or 
 
 test('skip existing sessions, forks, nested agents, side chats, rewinds and aborted creations', async () => {
   const { state, start, click } = fixture();
-  click('parent', true);
+  click('parent', 'enable');
   for (const source of ['clear', 'resume', 'compact', 'unknown']) await start(source, source);
   for (const patch of [{ isSeeded: true }, { isSeeded: undefined }, { origin: 'subagent' }, { origin: 'rewind' },
     { origin: 'side' }, { parentSession: 'p' }, { delegationDepth: 2 }, { id: 'another' }]) {
@@ -101,8 +101,8 @@ test('skip existing sessions, forks, nested agents, side chats, rewinds and abor
 
 test('concurrent creation merges all enabled providers once; re-announcement is idempotent', async () => {
   const { start, state, click, current } = fixture();
-  click('root', true, 'a');
-  click('root', true, 'b');
+  click('root', 'enable', 'a');
+  click('root', 'enable', 'b');
   await Promise.all(['X', 'Y', 'Z'].map(id => start(id)));
   await start('X');
   assert.equal(state.writes, 3);
@@ -116,7 +116,7 @@ test('late opt-out, deletion, ownership change, or editor failure never enables 
     channels => { channels.a.newChats = false; }, channels => { channels.a.excluded = [sessionKey('a', 'X')]; },
     () => { throw new Error('read-only'); }]) {
     const { start, click, state, read } = fixture();
-    click('root', true);
+    click('root', 'enable');
     state.beforeCommit = () => change(state.raw.channels);
     await start('X');
     assert.notEqual(read('X'), true);
@@ -128,6 +128,14 @@ test('a saved opt-out wins over a duplicate opt-in on both sides of the wire', (
   const both = { sessions: ['K', 'K'], excluded: ['K'], newChats: true };
   assert.equal(choice(both, 'K'), false);
   assert.equal(choice(both, 'unknown'), undefined);
-  assert.deepEqual(manualChoice(both, 'K', true, true), { sessions: ['K'], excluded: [], newChats: true });
-  assert.deepEqual(manualChoice(both, 'K', undefined, true), { sessions: [], excluded: [], newChats: true });
+  const child = { key: 'K', target: 'child' };
+  assert.deepEqual(manualChoice(both, { ...child, action: 'enable' }), { sessions: ['K'], excluded: [], newChats: true });
+  assert.deepEqual(manualChoice(both, { ...child, action: 'follow' }), { sessions: [], excluded: [], newChats: true });
+});
+
+test('missing or ambiguous actions cannot silently change a default', () => {
+  for (const change of [{ action: 'follow', target: 'chat' }, { action: 'enable' }, { target: 'child' },
+    { action: false, target: 'chat' }, { action: 'disable', target: 'child', key: '' }]) {
+    assert.throws(() => manualChoice(base, { key: 'K', ...change }), TypeError);
+  }
 });

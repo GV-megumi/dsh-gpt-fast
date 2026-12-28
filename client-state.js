@@ -1,16 +1,27 @@
 // Host-independent state helpers for the model menu and its trigger badge.
 export function createClientState(policy) {
-  // Settings can retain a ready but stale view after a failed refresh. Do
-  // not turn that view into an apparently confirmed checkmark or bolt.
+  // Both surfaces must identify the active owner before offering any write.
+  // A failed mirror may still hold a ready view from a different route.
+  function providerState(form, mirror, routes, provider) {
+    const failed = mirror.error != null || routes.status === 'error';
+    const unavailable = failed ? { failed: true } : {};
+    if (form.status !== 'ready' || mirror.status !== 'ready' || routes.status !== 'ready'
+        || form.revision < routes.revision) return unavailable;
+    const row = routes.rows.get(provider);
+    if (!row || row.provider !== provider || row.error) return unavailable;
+    const channels = form.value?.channels;
+    const stored = channels && Object.hasOwn(channels, provider) ? channels[provider] : undefined;
+    const grant = stored?.namespace === row.settingsNs ? stored : undefined;
+    const supported = !!policy.routeEndpoint(row, row.settingsNs, mirror.view?.namespaces);
+    if (failed) return supported && grant ? { failed: true, saved: grant } : unavailable;
+    return { row, supported, grant };
+  }
+
   function channelState(form, mirror, routes, provider, model) {
     if (!/^gpt-/i.test(model)) return {};
-    const channels = form.status === 'ready' && form.value?.channels;
-    const saved = channels && Object.hasOwn(channels, provider) ? channels[provider] : undefined;
-    if (mirror.error != null || (saved && routes.status === 'error')) return { failed: true, saved };
-    if (!saved || mirror.status !== 'ready' || routes.status !== 'ready' || form.revision < routes.revision) return {};
-    const row = routes.rows.get(provider);
-    if (!policy.routeEndpoint(row, saved.namespace, mirror.view?.namespaces)) return {};
-    return { channel: saved };
+    const state = providerState(form, mirror, routes, provider);
+    if (state.failed) return state; // saved is for a verified opt-out only
+    return state.supported && state.grant ? { channel: state.grant } : {};
   }
 
   function rootStatus(status, lastFailure, hasSelection) {
@@ -81,5 +92,5 @@ export function createClientState(policy) {
     };
   }
 
-  return { channelState, rootStatus, watchRoutes };
+  return { providerState, channelState, rootStatus, watchRoutes };
 }

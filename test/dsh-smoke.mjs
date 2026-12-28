@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { apply, Config, inject } from '../index.js';
+import { createClientState } from '../client-state.js';
 import { createPolicy } from '../policy.js';
 import { sessionKey } from '../request.js';
 
@@ -122,8 +123,8 @@ function settingsFixture(config, providers) {
   const path = ['channels', provider];
   return {
     forms, entry, configEditor,
-    click: (id, value, child = false) => forms.mutate(ns, [{ op: 'set', path,
-      value: createPolicy().manualChoice(config.channels.get()[provider], sessionKey(provider, id), value, child),
+    click: (id, action, target = 'chat') => forms.mutate(ns, [{ op: 'set', path,
+      value: createPolicy().manualChoice(config.channels.get()[provider], { key: sessionKey(provider, id), action, target }),
     }], revision),
     allow: (sessions, expected = revision, excluded) => forms.mutate(ns, [
       { op: 'set', path, value: { namespace: 'llm-pi-ai', sessions, ...(excluded && { excluded }) } },
@@ -161,7 +162,13 @@ try {
   await loader.create({ id: 'llm', name: '@deepseek-ai/dsh-llm' });
   await loader.await();
   assert.equal(loader.resolve('llm').moduleNamespace.markAgentLoopRequest, markAgentLoopRequest);
-  ctx.provide('credentials', { resolve: async () => ({ value: 'offline-fixture' }) });
+  const fixtureRefs = [];
+  let duringResolve;
+  ctx.provide('credentials', { resolve: async ref => {
+    fixtureRefs.push(ref);
+    if (duringResolve) await duringResolve();
+    return { value: ref === 'SECOND_FIXTURE' ? 'offline-second' : 'offline-first' };
+  } });
   const providers = { [provider]: {
     apiKeyEnv: 'TEST_FIXTURE', baseURL: 'https://example.invalid/v1', api: 'openai-responses', models: [{ id: model }],
   } };
@@ -193,10 +200,10 @@ try {
   }).serial('agent/created', { source });
   await open('alpha');
   await open('beta');
-  await settings.click('alpha', true);
+  await settings.click('alpha', 'enable');
   await open('three');
   await open('beta', 'resume');
-  await settings.click('child', false, true);
+  await settings.click('child', 'disable', 'child');
   await open('four');
   await open('fork', 'startup', { isSeeded: true });
   await open('new-child', 'startup', { origin: 'subagent', parentSession: 'alpha' });
@@ -207,7 +214,7 @@ try {
   };
   assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'fork', 'new-child']),
     ['priority', undefined, 'priority', 'priority', undefined, undefined], 'new chat snapshot');
-  await settings.click('four', false);
+  await settings.click('four', 'disable');
   await open('five');
   await open('three', 'resume');
   assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'five']),
@@ -228,6 +235,17 @@ try {
   await loader.await();
   expectedEndpoint = overlay;
   const shadow = await send('alpha');
+  // The Fast revision has not moved. A failed mirror must still withhold
+  // the old owner's opt-out; the settings revision would not reject it.
+  const active = ctx.llm.listConfigurableProviders().find(row => row.provider === provider);
+  assert.equal(active.settingsNs, 'overlay');
+  const namespaces = settings.forms.describe();
+  const revision = namespaces[0].revision;
+  const failed = createClientState(createPolicy()).channelState(
+    { status: 'ready', revision, value: { channels: config.channels.get() } },
+    { status: 'ready', error: 'timeout', view: { namespaces } },
+    { status: 'ready', revision, rows: new Map([[provider, active]]) }, provider, model);
+  assert.deepEqual(failed, { failed: true }, 'retry only on a different provider row');
   const prepared = await prepare('alpha');
   loader.remove('overlay');
   await loader.await();
@@ -248,6 +266,41 @@ try {
   await loader.await();
   assert.deepEqual(await send('alpha', { prepared: shared }), baseline, 'same URL, obsolete row');
   assert.deepEqual(await send('alpha'), fast, 'fresh request after shared URL overlay');
+  // A credential reference can change in place without a directory event.
+  // Use the real volatile Loader update and record only the fixture names.
+  let adapterChanges = 0;
+  const stopCounting = ctx.on('llm/adapters-updated', () => { adapterChanges++; });
+  async function replaceReference(apiKeyEnv) {
+    const changed = { ...providers[provider], apiKeyEnv };
+    await loader.update('llm-pi-ai', { config: { providers: { [provider]: changed } } });
+    await loader.await();
+    providers[provider] = changed;
+  }
+  await settings.revoke();
+  const beforeGrant = await prepare('alpha');
+  await replaceReference('SECOND_FIXTURE');
+  ctx.emit('settings/document-updated', 'llm-pi-ai', 2);
+  await settings.allow(enabled);
+  const oldA = await send('alpha', { prepared: beforeGrant });
+  const newB = await send('alpha');
+  const beforeRefresh = await prepare('alpha');
+  await replaceReference('TEST_FIXTURE');
+  // Stream before the Settings mirror learns of the change. Fast stayed on.
+  const oldB = await send('alpha', { prepared: beforeRefresh });
+  const newA = await send('alpha');
+  assert.deepEqual(fixtureRefs.slice(-4), ['TEST_FIXTURE', 'SECOND_FIXTURE', 'SECOND_FIXTURE', 'TEST_FIXTURE']);
+  assert.deepEqual([oldA, newB, oldB, newA].map(item => item.service_tier),
+    [undefined, 'priority', undefined, 'priority'], 'same row: grant after prepare / fresh / silent credential swap / fresh');
+  assert.deepEqual([oldA, newB, oldB, newA], [baseline, fast, baseline, fast]);
+  // The stream already has a permit, but the SDK has not called fetch yet.
+  duringResolve = () => replaceReference('SECOND_FIXTURE');
+  assert.deepEqual(await send('alpha'), baseline, 'changed during native credential resolution');
+  duringResolve = undefined;
+  assert.deepEqual(await send('alpha'), fast);
+  assert.deepEqual(fixtureRefs.slice(-2), ['TEST_FIXTURE', 'SECOND_FIXTURE']);
+  await replaceReference('TEST_FIXTURE');
+  stopCounting();
+  assert.equal(adapterChanges, 0);
   const ids = fast.input.filter(item => item.call_id).map(item => item.call_id);
   assert.deepEqual(ids, [callId, callId]);
   const inherited = { ...childBaseline, service_tier: 'priority' };
@@ -277,7 +330,7 @@ try {
   if (!relay) assert.equal(globalThis.fetch, capture, 'fetch was not restored');
   assert.deepEqual(await send('alpha'), baseline, 'root still received priority after disable');
   assert.deepEqual(await send('child'), childBaseline, 'child still received priority after disable');
-  assert.equal(calls.length, 36);
+  assert.equal(calls.length, 42);
   console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
     'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {
