@@ -118,8 +118,8 @@ function settingsFixture(config, providers) {
   const path = ['channels', provider];
   return {
     forms,
-    allow: (sessions, expected = revision) => forms.mutate(ns, [
-      { op: 'set', path, value: { namespace: 'llm-pi-ai', sessions } },
+    allow: (sessions, expected = revision, excluded) => forms.mutate(ns, [
+      { op: 'set', path, value: { namespace: 'llm-pi-ai', sessions, ...(excluded && { excluded }) } },
     ], expected),
     revoke: () => forms.mutate(ns, [{ op: 'unset', path }], revision),
   };
@@ -149,9 +149,16 @@ try {
   const config = Config({});
   const settings = settingsFixture(config, providers);
   ctx.provide('settings', settings.forms);
+  const root = { id: 'alpha', model: { current: () => ({ provider, model }) } };
+  const child = { id: 'child' };
+  const agents = new Map([root, child, { id: 'beta' }].map(agent => [agent.id, agent]));
+  ctx.provide('agents', { get: id => agents.get(id) });
+  ctx.provide('subagents', { rootOf: agent => agent === child ? root : agent });
   pi.apply(ctx, pi.Config({ providers }));
   const baseline = await send('alpha');
-  apply(ctx, config);
+  const childBaseline = await send('child');
+  const plugin = ctx.plugin(function fastScope() {});
+  apply(plugin.ctx, config);
   assert.deepEqual(await send('alpha'), baseline);
   await settings.allow([]);
   assert.deepEqual(await send('alpha'), baseline);
@@ -165,19 +172,38 @@ try {
   assert.equal(normal.service_tier, undefined);
   const ids = fast.input.filter(item => item.call_id).map(item => item.call_id);
   assert.deepEqual(ids, [callId, callId]);
+  const inherited = { ...childBaseline, service_tier: 'priority' };
+  assert.deepEqual(await send('child'), inherited, 'child must inherit priority and keep its own native payload');
+  const childKey = sessionKey(provider, 'child');
+  await settings.allow(enabled, undefined, [childKey]);
+  assert.deepEqual(await send('child'), childBaseline, 'an explicit opt-out must override the root');
+  assert.deepEqual(await send('alpha'), fast);
+  await settings.allow(enabled, undefined, []);
+  assert.deepEqual(await send('child'), inherited, 'reset resumes inheritance');
   await settings.allow([]);
+  assert.deepEqual(await send('alpha'), baseline);
+  assert.deepEqual(await send('child'), childBaseline);
+  await settings.allow([childKey]);
+  assert.deepEqual(await send('child'), inherited, 'saved child opt-in survives root opt-out');
   assert.deepEqual(await send('alpha'), baseline);
   await settings.allow(enabled);
   await settings.revoke();
   assert.deepEqual(config.channels.get(), {});
   assert.deepEqual(await send('alpha'), baseline);
-  assert.equal(calls.length, 7);
+  assert.deepEqual(await send('child'), childBaseline);
+  // Stop only Fast, with settings still opted in. A relay owns the outer
+  // fetch accessor, so check the captured body instead of function identity.
+  await settings.allow(enabled);
+  assert.deepEqual(await send('child'), inherited);
+  await plugin.dispose();
+  if (!relay) assert.equal(globalThis.fetch, capture, 'fetch was not restored');
+  assert.deepEqual(await send('alpha'), baseline, 'root still received priority after disable');
+  assert.deepEqual(await send('child'), childBaseline, 'child still received priority after disable');
+  assert.equal(calls.length, 19);
   console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
     'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {
   await ctx.fiber.dispose();
-  const restored = relay || globalThis.fetch === capture;
   Object.defineProperty(globalThis, 'fetch', originalDescriptor);
   await stopRelay?.();
-  assert.ok(restored, 'fetch was not restored');
 }

@@ -5,7 +5,27 @@ export function sessionKey(provider, sessionId) {
   return createHash('sha256').update(JSON.stringify([provider, sessionId])).digest('hex');
 }
 
-function optedIn(channels, request, routeAllowed) {
+function choice(channel, provider, sessionId) {
+  const key = sessionKey(provider, sessionId);
+  if (channel.excluded?.includes(key)) return false;
+  if (channel.sessions.includes(key)) return true;
+  return undefined;
+}
+
+// Ask DSH for the exact live tree, not a parentSession link: a normal fork
+// has such a link too, and a nested child's creator may no longer be live.
+function followsRoot(ctx, channels, sessionId, routeAllowed) {
+  const agent = ctx.get('agents')?.get(sessionId);
+  if (!agent) return false;
+  const root = ctx.get('subagents')?.rootOf(agent);
+  if (!root?.id || root.id === sessionId) return false;
+  const { provider, model } = root.model.current() ?? {};
+  if (!provider || !/^gpt-/i.test(model) || !Object.hasOwn(channels, provider)) return false;
+  const channel = channels[provider];
+  return choice(channel, provider, root.id) === true && routeAllowed(provider, channel.namespace);
+}
+
+function optedIn(ctx, channels, request, routeAllowed) {
   const { provider, sessionId, model, purpose } = request;
   if (!sessionId || !provider || purpose != null || !/^gpt-/i.test(model)) return false;
   if (!Object.hasOwn(channels, provider)) return false;
@@ -14,7 +34,9 @@ function optedIn(channels, request, routeAllowed) {
   if (!Object.isFrozen(request) || !Object.isFrozen(request.messages) || !Array.isArray(request.messages)
       || !Object.hasOwn(request, 'toolHistory') || !request.signal || request.signal.aborted) return false;
   const channel = channels[provider];
-  return channel.sessions.includes(sessionKey(provider, sessionId)) && routeAllowed(provider, channel.namespace);
+  const enabled = choice(channel, provider, sessionId) ?? followsRoot(ctx, channels, sessionId, routeAllowed);
+  // Never substitute the root's identity or route into the child request.
+  return enabled && routeAllowed(provider, channel.namespace);
 }
 
 function responsesEndpoint(baseURL) {
@@ -99,8 +121,8 @@ export function installPriority(ctx, channels, routeAllowed, runtime = globalThi
   const scope = new AsyncLocalStorage();
   ctx.on('llm/stream', (request, next) => {
     let enabled = false;
-    try { enabled = optedIn(channels(), request, routeAllowed); }
-    catch { /* Settings unavailable: preserve normal model access. */ }
+    try { enabled = optedIn(ctx, channels(), request, routeAllowed); }
+    catch { /* Unavailable settings or live owner: preserve native handling. */ }
     if (!enabled) {
       // Also isolate nested auxiliary streams started by another listener.
       return scope.getStore() ? inScope(scope, undefined, next) : next();

@@ -23,14 +23,18 @@ function fixture(t) {
     channels: { [provider]: { namespace, sessions: [key] } },
     row: { provider, settingsNs: namespace, settingsPath: ['providers', provider] },
     profile: { api: 'openai-responses' },
+    services: {},
+    otherProfiles: {},
   };
   const ctx = {
+    get: name => state.services[name],
     on(name, listener) { hooks[name] = listener; },
     effect(start) { disposers.push(start()); },
-    llm: { listConfigurableProviders: () => [state.row] },
+    llm: { listConfigurableProviders: () => [state.row, ...Object.keys(state.otherProfiles).map(id =>
+      ({ provider: id, settingsNs: namespace, settingsPath: ['providers', id] }))] },
     settings: { describe(options) {
       assert.deepEqual(options, { redactSecrets: true });
-      return [{ ns: namespace, value: { providers: { [provider]: state.profile } } }];
+      return [{ ns: namespace, value: { providers: { [provider]: state.profile, ...state.otherProfiles } } }];
     } },
   };
   const captured = [];
@@ -74,6 +78,106 @@ test('default off; a provider grant alone never enables a chat; revocation is li
   assert.equal(await send(), post);
   delete state.channels[provider];
   assert.equal(await send(), post);
+});
+
+// Model a live DSH tree. Ordinary forks also carry parentSession, but rootOf
+// deliberately returns the fork itself. A nested child needs no live creator.
+function tree(t) {
+  const fixtureState = fixture(t);
+  const { state, send } = fixtureState;
+  state.selection = { provider, model };
+  const root = { id: sessionId, model: { current: () => state.selection } };
+  const child = { id: 'child', session: { header: { origin: 'subagent', parentSession: sessionId } } };
+  const nested = { id: 'nested', session: { header: { origin: 'subagent', parentSession: 'gone' } } };
+  const fork = { id: 'fork', session: { header: { parentSession: sessionId } } };
+  const live = new Map([root, child, nested, fork].map(agent => [agent.id, agent]));
+  state.services.agents = live;
+  state.services.subagents = { rootOf: agent => agent === child || agent === nested ? root : agent };
+  const ask = (id, patch = {}, opts = {}) => send({ input: Object.freeze({ ...request, sessionId: id, ...patch }), ...opts });
+  return { ...fixtureState, live, ask };
+}
+
+test('managed descendants follow live root Fast without copying preferences to children or forks', async t => {
+  const { state, ask } = tree(t);
+  const channel = state.channels[provider];
+  const results = await Promise.all([sessionId, 'child', 'nested', 'fork', 'unknown'].map(id => ask(id)));
+  assert.deepEqual(results.map(tier), ['priority', 'priority', 'priority', undefined, undefined]);
+  assert.deepEqual(channel.sessions, [key]);
+  channel.sessions = [];
+  assert.equal(await ask('child'), post);
+  channel.sessions = [key];
+  assert.equal(tier(await ask('nested')), 'priority');
+  delete state.channels[provider];
+  assert.equal(await ask('child'), post);
+});
+
+test('both the selected root route and actual child route must qualify, even across providers', async t => {
+  const { state, ask, hooks } = tree(t);
+  const other = { provider: 'second', model: 'gpt-other' };
+  const init = { ...post, body: JSON.stringify({ ...payload, model: other.model, reasoning: { effort: 'low' } }) };
+  const sendOther = () => ask('child', other, { init });
+  state.otherProfiles.second = { api: 'openai-responses' };
+  assert.equal(await sendOther(), init);
+  state.channels.second = { namespace, sessions: [] };
+  assert.deepEqual(JSON.parse((await sendOther()).body), { ...JSON.parse(init.body), service_tier: 'priority' });
+  state.channels.second.namespace = 'replaced';
+  assert.equal(await sendOther(), init);
+  state.channels.second.namespace = namespace;
+  state.selection = other; // A saved preference on the inactive route is not consent.
+  assert.equal(await ask('child'), post);
+  state.channels.second.sessions = [sessionKey('second', sessionId)];
+  assert.equal(tier(await ask('child')), 'priority');
+  state.otherProfiles.second.api = 'openai-completions';
+  hooks['settings/document-updated']();
+  assert.equal(await ask('child'), post);
+  state.selection = { provider, model };
+  assert.equal(await sendOther(), init);
+  state.selection = { provider, model: 'non-gpt' };
+  assert.equal(await ask('child'), post);
+});
+
+test('an explicit child choice overrides inheritance only for that child and provider', async t => {
+  const { state, ask } = tree(t);
+  const childKey = sessionKey(provider, 'child');
+  state.channels = Config({ channels: { [provider]: { namespace, sessions: [key], excluded: [childKey] } } }).channels.get();
+  assert.equal(await ask('child'), post);
+  assert.equal(tier(await ask('nested')), 'priority');
+  state.channels = Config({ channels: { [provider]: { namespace, sessions: [childKey] } } }).channels.get();
+  assert.equal(tier(await ask('child')), 'priority');
+  assert.equal(await ask('nested'), post);
+  assert.equal(await ask(sessionId), post);
+});
+
+test('a child opt-out stays on its provider when switching away and back', async t => {
+  const { state, ask } = tree(t);
+  const other = { provider: 'second', model: 'gpt-other' };
+  const init = { ...post, body: JSON.stringify({ ...payload, model: other.model }) };
+  state.otherProfiles.second = { api: 'openai-responses' };
+  state.channels.second = { namespace, sessions: [] };
+  state.channels[provider].excluded = [sessionKey(provider, 'child')];
+  assert.equal(await ask('child'), post);
+  assert.equal(tier(await ask('child', other, { init })), 'priority');
+  assert.equal(await ask('child'), post);
+  assert.equal(tier(await ask(sessionId)), 'priority');
+});
+
+test('inheritance cannot bypass child identity, request guards or missing live ownership', async t => {
+  const { state, ask, live } = tree(t);
+  for (const patch of [{ purpose: 'summary' }, { model: 'other' }, { signal: AbortSignal.abort() }]) {
+    assert.equal(await ask('child', patch), post);
+  }
+  assert.equal(await ask('child', {}, { meta: { sessionId } }), post);
+  const explicit = { ...post, body: JSON.stringify({ ...payload, service_tier: 'default' }) };
+  assert.equal(await ask('child', {}, { init: explicit }), explicit);
+  state.selection = undefined;
+  assert.equal(await ask('child'), post);
+  state.selection = { provider, model };
+  state.services.subagents.rootOf = () => { throw new Error('owner no longer resident'); };
+  assert.equal(await ask('child'), post);
+  delete state.services.subagents;
+  assert.equal(await ask('child'), post);
+  live.clear();
+  assert.equal(tier(await ask(sessionId)), 'priority');
 });
 
 test('browser and host fingerprints agree, including Unicode and separator characters', async () => {

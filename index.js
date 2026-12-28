@@ -3,12 +3,12 @@ import { installPriority } from './request.js';
 
 export const inject = ['llm', 'settings'];
 
-// An entry grants access to the switch, not to priority processing. Only
-// explicitly enabled sessions have a fingerprint in that channel's list.
+// Inheritance is derived at dispatch. Only explicit choices go to disk.
 export const Config = z.object({
   channels: z.dict(z.object({
     namespace: z.string().required(),
     sessions: z.array(z.string()).default([]),
+    excluded: z.array(z.string()).default([]),
   })).default({}).volatile(),
 });
 
