@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-fast",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Opt in to priority processing per provider and conversation in the native DeepSeek Harness model menu.",
   "author": "GV-megumi",
   "license": "MIT",

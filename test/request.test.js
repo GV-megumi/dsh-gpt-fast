@@ -156,6 +156,31 @@ test('skip missing or mismatched adapter metadata and other endpoints', async t 
   }
 });
 
+test('recognize the exact Responses destination behind a local billion-context relay', async t => {
+  const { send, captured } = fixture(t);
+  const relay = 'http://127.0.0.1:47001/bili/';
+  for (const address of [relay + url, new URL(relay + url + '?v=1'),
+    'http://[::1]:8000/bili/responses/' + url, 'http://localhost:61001/bili/' + url]) {
+    const init = { ...post, body: JSON.stringify({ ...payload, x_bili_msg_ids: ['1'] }) };
+    const out = await send({ address, init });
+    assert.equal(tier(out), 'priority');
+    assert.deepEqual(JSON.parse(out.body), { ...JSON.parse(init.body), service_tier: 'priority' });
+    assert.equal(captured.at(-1).input, address);
+  }
+  for (const address of [relay + 'https://other.invalid/v1/responses', relay + url + '/compact',
+    relay + 'http://example.invalid/v1/responses', relay + encodeURIComponent(url),
+    'https://relay.invalid/bili/' + url, 'http://127.0.0.1.evil.invalid/bili/' + url,
+    'http://localhost:61001/other/' + url, 'http://localhost:61001/?url=' + url,
+    'http://user@127.0.0.1:47001/bili/' + url, 'ftp://localhost/bili/' + url]) {
+    assert.equal(await send({ address }), post);
+  }
+  const address = relay + url;
+  assert.equal(await send({ address, input: Object.freeze({ ...request, sessionId: 'not-enabled' }) }), post);
+  assert.equal(await send({ address, meta: { provider: 'other' } }), post);
+  const explicit = { ...post, body: JSON.stringify({ ...payload, service_tier: 'default' }) };
+  assert.equal(await send({ address, init: explicit }), explicit);
+});
+
 test('respect explicit tiers, signed and nonstandard payloads; fix stale content length', async t => {
   const { send } = fixture(t);
   const bodies = [{ service_tier: 'default' }, { service_tier: null }, { service_tier: 'flex' },

@@ -8,8 +8,7 @@ window.__ModuleLoader__.load({
     const PI = 'llm-pi-ai';
     const messages = {
       zh: {
-        allow: '允许 Fast 模式',
-        hint: '即时保存。选用 GPT 后，点击输入框的模型名开启 Fast，可能额外收费。',
+        allow: 'Fast 模式',
         revoke: '关闭会清除此渠道所有会话的 Fast 设置。',
         fast: 'Fast',
         usage: '本会话从下一次请求起使用优先处理，可能额外收费。',
@@ -20,8 +19,7 @@ window.__ModuleLoader__.load({
         insecure: '请在桌面端、本机或 HTTPS 页面上使用 Fast。',
       },
       en: {
-        allow: 'Allow Fast mode',
-        hint: 'Saved immediately. Pick a GPT model, then turn on Fast in its menu per chat. Extra charges may apply.',
+        allow: 'Fast mode',
         revoke: 'Turning this off clears Fast for all chats on this provider.',
         fast: 'Fast',
         usage: 'Request priority for this chat starting with the next request. Extra charges may apply.',
@@ -37,7 +35,10 @@ window.__ModuleLoader__.load({
       .gpt-fast-control{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;min-width:0;
         background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:start;border:0;cursor:pointer}
       .gpt-fast-control:disabled{cursor:default;opacity:.6}
-      .gpt-fast-card{padding:10px 0;font-size:14px;line-height:20px}
+      /* DSH 0.4 shares this slot between the list and the editor, with no open prop. */
+      .gpt-fast-provider{display:none}
+      li[class*="_rowCardOpen"] .gpt-fast-provider{display:block}
+      .gpt-fast-card{padding:2px 0;min-height:28px;font-size:14px;line-height:20px}
       .gpt-fast-menu{padding:6px 8px;min-height:34px;border-radius:8px;font-size:14px;line-height:20px}
       .gpt-fast-menu:is(:hover,:focus-visible):not(:disabled){background:var(--dsw-alias-bg-layer-2)}
       .gpt-fast-control:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px}
@@ -122,7 +123,7 @@ window.__ModuleLoader__.load({
         const busy = React.useRef(false);
         const unavailable = !state.writable ? t('readOnly') : reason;
         const label = t(menu ? 'fast' : 'allow');
-        const hint = unavailable || (menu ? t('usage') : t('hint') + (checked ? ' ' + t('revoke') : ''));
+        const hint = unavailable || (menu ? t('usage') : checked ? t('revoke') : undefined);
         async function save() {
           if (busy.current || locked || unavailable) return;
           busy.current = true;
@@ -146,10 +147,9 @@ window.__ModuleLoader__.load({
             type: 'button', role: 'switch', className: `gpt-fast-control gpt-fast-${menu ? 'menu' : 'card'}`,
             'aria-checked': checked, 'aria-label': label, 'aria-description': hint, 'aria-busy': pending,
             disabled: !!(locked || unavailable), 'aria-disabled': !!(locked || unavailable || pending),
-            title: hint, onClick: save,
+            title: menu ? hint : unavailable, onClick: save,
           }, menu && h(Bolt, { on: checked }),
-          h('span', { className: 'gpt-fast-copy' }, label,
-            !menu && h('span', { className: 'gpt-fast-hint' }, hint)),
+          h('span', { className: 'gpt-fast-copy' }, label),
           pending && h('span', { role: 'status', className: 'gpt-fast-hint' }, t('saving')),
           h('span', { className: 'gpt-fast-track', 'aria-hidden': true }, h('span', { className: 'gpt-fast-thumb' }))),
           failed && !menu && h('span', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)' } }, t('failed')));
@@ -166,8 +166,9 @@ window.__ModuleLoader__.load({
           && state.value.channels[provider].namespace === row.settingsNs;
         const supported = !row.error && supportsResponses(provider, profile);
         if (!supported && !checked) return null;
-        return h(Control, { key: provider, t, provider, state, checked,
-          change: checked ? null : { namespace: row.settingsNs, sessions: [] } });
+        return h('div', { className: 'gpt-fast-provider', key: provider },
+          h(Control, { t, provider, state, checked,
+            change: checked ? null : { namespace: row.settingsNs, sessions: [] } }));
       }
 
       function FastOption({ directory, sessionId, locked, reportFailure, t }) {

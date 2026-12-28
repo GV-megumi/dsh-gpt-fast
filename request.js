@@ -25,13 +25,21 @@ function responsesEndpoint(baseURL) {
   } catch { /* Unfamiliar adapter: leave the request alone. */ }
 }
 
+function matchesEndpoint(url, endpoint) {
+  if (url.origin + url.pathname === endpoint) return true;
+  // billion-context keeps its fetch wrapper first. Our hook then sees the
+  // loopback hop, not the SDK URL. Match its entire embedded destination.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return false;
+  return url.pathname === '/bili/' + endpoint || url.pathname === '/bili/responses/' + endpoint;
+}
+
 // Edit just the outer JSON object. In particular, do not serialize tool
 // histories, replay IDs, reasoning, large numbers or image inputs again.
 function withPriority(input, init, call) {
   if (init?.method !== 'POST') return;
   if (typeof input !== 'string' && !(input instanceof URL)) return;
-  const url = new URL(input);
-  if (url.origin + url.pathname !== call.endpoint) return;
+  if (!matchesEndpoint(new URL(input), call.endpoint)) return;
   call.endpoint = undefined; // never transfer a declined edit to a later POST
   if (typeof init.body !== 'string') return;
   const body = JSON.parse(init.body);

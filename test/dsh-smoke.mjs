@@ -1,6 +1,8 @@
 // Optional offline integration check, run in the installed DSH Node runtime.
-// Real Cordis waterfalls + pi-ai + OpenAI SDK. No profile, key or network.
+// Real Cordis waterfalls + pi-ai + OpenAI SDK. No user data or upstream traffic.
+// --bili: use the installed billion-context interceptor with a loopback-only sink.
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,10 +18,13 @@ const { updateVolatile } = await load('cosmokit');
 const pi = await load('dsh-llm-pi-ai');
 const ctx = new Context();
 const provider = 'demo', model = 'gpt-6.3-astra';
+const relay = process.argv.includes('--bili');
+const endpoint = 'https://example.invalid/v1/responses';
 const calls = [];
+const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
 const original = globalThis.fetch;
 const capture = async (url, init) => {
-  assert.equal(String(url), 'https://example.invalid/v1/responses');
+  assert.equal(String(url), endpoint);
   calls.push(JSON.parse(init.body));
   const item = { id: 'msg_example', type: 'message', role: 'assistant', status: 'in_progress', content: [] };
   const part = { type: 'output_text', text: '', annotations: [] };
@@ -39,6 +44,41 @@ const capture = async (url, init) => {
     headers: { 'content-type': 'text/event-stream' },
   });
 };
+
+// Run in an isolated process: the real interceptor installs its own global
+// fetch accessor and reorders wrappers registered after it. No proxy is started.
+async function setupRelay() {
+  const resolve = createRequire(join(process.env.DSH_PROFILE_DIR, 'package.json')).resolve;
+  const { installDshIntercepts } = await import(pathToFileURL(resolve('billion-context/dsh')).href);
+  const target = '/bili/' + endpoint;
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.url, target);
+      assert.equal(req.method, 'POST');
+      const body = Buffer.concat(await Array.fromAsync(req)).toString();
+      const reply = await capture(endpoint, { body });
+      res.writeHead(200, Object.fromEntries(reply.headers));
+      res.end(await reply.text());
+    } catch (error) {
+      res.writeHead(400);
+      res.end(error.message);
+    }
+  });
+  await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok));
+  const stop = () => new Promise(ok => server.close(ok));
+  try {
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    globalThis.fetch = (input, init) => {
+      assert.equal(String(input), origin + target);
+      return original(input, init);
+    };
+    installDshIntercepts({ origin });
+    return stop;
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
 
 const callId = 'call_' + 'a'.repeat(32);
 const itemId = 'fc_' + 'b'.repeat(50);
@@ -87,16 +127,20 @@ function settingsFixture(config, providers) {
 
 async function send(sessionId) {
   const tools = [{ name: 'example', description: 'Test', parameters: { type: 'object', properties: {} } }];
-  const request = markAgentLoopRequest(Object.freeze({ provider, model, sessionId, messages: Object.freeze(messages),
-    tools, toolHistory: { tools, updates: [] }, signal: new AbortController().signal }));
-  const chunks = await Array.fromAsync(ctx.llm.stream(request));
+  const signal = AbortSignal.timeout(5000);
+  const call = await ctx.llm.prepareCall({ provider, model }, signal);
+  const request = markAgentLoopRequest(Object.freeze({ ...call.config, sessionId, messages: Object.freeze(messages),
+    tools, toolHistory: { tools, updates: [] }, signal }));
+  const chunks = await Array.fromAsync(call.stream(request));
   const finish = chunks.at(-1);
   assert.equal(finish?.reason?.kind, 'stop', JSON.stringify(finish?.reason));
   return calls.at(-1);
 }
 
+let stopRelay;
 try {
-  globalThis.fetch = capture;
+  if (relay) stopRelay = await setupRelay();
+  else globalThis.fetch = capture;
   new LlmRuntime(ctx);
   ctx.provide('credentials', { resolve: async () => ({ value: 'offline-fixture' }) });
   const providers = { [provider]: {
@@ -116,6 +160,7 @@ try {
   await assert.rejects(settings.allow([], 0), { name: 'SettingsConflictError' });
   const fast = await send('alpha');
   const normal = await send('beta');
+  assert.equal(fast.service_tier, 'priority', 'missing priority on the enabled chat');
   assert.deepEqual(fast, { ...baseline, service_tier: 'priority' });
   assert.equal(normal.service_tier, undefined);
   const ids = fast.input.filter(item => item.call_id).map(item => item.call_id);
@@ -127,10 +172,12 @@ try {
   assert.deepEqual(config.channels.get(), {});
   assert.deepEqual(await send('alpha'), baseline);
   assert.equal(calls.length, 7);
-  console.log('DSH settings + adapter OK: native / default off / allowed / Fast / other chat / off / revoked; call_id lengths:', ids.map(x => x.length));
+  console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
+    'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {
   await ctx.fiber.dispose();
-  const restored = globalThis.fetch === capture;
-  globalThis.fetch = original;
+  const restored = relay || globalThis.fetch === capture;
+  Object.defineProperty(globalThis, 'fetch', originalDescriptor);
+  await stopRelay?.();
   assert.ok(restored, 'fetch was not restored');
 }
