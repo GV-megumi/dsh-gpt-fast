@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "GPT Fast toggle",
-    "description": "In Settings → Models, edit an OpenAI Responses provider and enable Fast mode. Click the GPT model name to toggle Fast. Local subagents follow the main chat on allowed providers unless you override their switch. The bolt shows a preference. Priority may cost extra or be unsupported. Off by default. Provider changes save immediately; disabling a provider clears its chat choices. Uses native requests and sign-in, saving only provider identifiers and chat fingerprints. Disabling the plugin stops priority injection."
+    "description": "In Settings → Models, edit an OpenAI Responses provider and enable Fast mode. Click the GPT model name to toggle Fast. New chats remember your last manual choice per provider. Existing chats are unchanged. Local subagents follow the main chat unless overridden. The bolt indicates a request for priority, which may cost extra or be unsupported. Off by default. Provider changes save immediately; turning off permission clears its default and chat choices. Uses native requests and sign-in, storing only provider identifiers, defaults and chat fingerprints. Disabling the plugin stops priority injection."
   }
 }

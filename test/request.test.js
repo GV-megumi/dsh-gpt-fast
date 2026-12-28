@@ -11,27 +11,42 @@ const sessionId = 'chat-one';
 const baseURL = 'https://example.invalid/v1/';
 const url = baseURL + 'responses';
 const key = sessionKey(provider, sessionId);
-const request = Object.freeze({ provider, model, sessionId, messages: Object.freeze([]),
-  signal: new AbortController().signal, toolHistory: { tools: [], updates: [] } });
+const native = new WeakSet();
+function loopRequest(patch = {}) {
+  const input = Object.freeze({ provider, model, sessionId, messages: Object.freeze([]),
+    signal: new AbortController().signal, toolHistory: { tools: [], updates: [] }, ...patch });
+  native.add(input);
+  return input;
+}
+const request = loopRequest();
 const payload = { model, stream: true, input: [{ role: 'user', content: 'Example' }] };
 const post = { method: 'POST', body: JSON.stringify(payload) };
 const tier = init => JSON.parse(init.body).service_tier;
 
 function fixture(t) {
   const hooks = {}, disposers = [];
+  class LlmRuntime {}
+  const entry = { options: { name: '@deepseek-ai/dsh-llm' },
+    moduleNamespace: { default: LlmRuntime, isAgentLoopRequest: request => native.has(request) } };
   const state = {
     channels: { [provider]: { namespace, sessions: [key] } },
     row: { provider, settingsNs: namespace, settingsPath: ['providers', provider] },
-    profile: { api: 'openai-responses' },
-    services: {},
+    profile: { api: 'openai-responses', baseURL },
+    services: { loader: { entries: () => [entry] } },
     otherProfiles: {},
   };
   const ctx = {
     get: name => state.services[name],
-    on(name, listener) { hooks[name] = listener; },
+    on(name, listener) {
+      const previous = hooks[name];
+      hooks[name] = previous ? (...args) => { previous(...args); return listener(...args); } : listener;
+    },
     effect(start) { disposers.push(start()); },
-    llm: { listConfigurableProviders: () => [state.row, ...Object.keys(state.otherProfiles).map(id =>
-      ({ provider: id, settingsNs: namespace, settingsPath: ['providers', id] }))] },
+    llm: Object.assign(new LlmRuntime(), {
+      listProviders: () => state.dormant ? [] : [provider, ...Object.keys(state.otherProfiles)].map(id => ({ id })),
+      listConfigurableProviders: () => [state.row, ...Object.keys(state.otherProfiles).map(id =>
+        ({ provider: id, settingsNs: namespace, settingsPath: ['providers', id] }))],
+    }),
     settings: { describe(options) {
       assert.deepEqual(options, { redactSecrets: true });
       return [{ ns: namespace, value: { providers: { [provider]: state.profile, ...state.otherProfiles } } }];
@@ -47,7 +62,12 @@ function fixture(t) {
   installPriority(ctx, () => state.channels, routeGuard(ctx), runtime);
   const dispose = () => disposers.splice(0).reverse().forEach(stop => stop());
   t.after(dispose);
-  const stream = (input, produce) => hooks['llm/stream'](input, produce);
+  const stream = (input, produce) => {
+    const original = { provider: input.provider, model: input.model };
+    const proposal = hooks['agent/request']({ agent: { id: input.sessionId }, signal: input.signal }, () => original);
+    assert.equal(proposal, original);
+    return hooks['llm/stream'](input, produce);
+  };
   function prepare(input = request, patch = {}) {
     const headers = new Headers({ 'x-test': 'same' });
     const out = hooks['llm-pi-ai/request-headers']({ ...input, baseURL, ...patch }, headers, () => headers);
@@ -93,7 +113,7 @@ function tree(t) {
   const live = new Map([root, child, nested, fork].map(agent => [agent.id, agent]));
   state.services.agents = live;
   state.services.subagents = { rootOf: agent => agent === child || agent === nested ? root : agent };
-  const ask = (id, patch = {}, opts = {}) => send({ input: Object.freeze({ ...request, sessionId: id, ...patch }), ...opts });
+  const ask = (id, patch = {}, opts = {}) => send({ input: loopRequest({ sessionId: id, ...patch }), ...opts });
   return { ...fixtureState, live, ask };
 }
 
@@ -116,7 +136,7 @@ test('both the selected root route and actual child route must qualify, even acr
   const other = { provider: 'second', model: 'gpt-other' };
   const init = { ...post, body: JSON.stringify({ ...payload, model: other.model, reasoning: { effort: 'low' } }) };
   const sendOther = () => ask('child', other, { init });
-  state.otherProfiles.second = { api: 'openai-responses' };
+  state.otherProfiles.second = { api: 'openai-responses', baseURL };
   assert.equal(await sendOther(), init);
   state.channels.second = { namespace, sessions: [] };
   assert.deepEqual(JSON.parse((await sendOther()).body), { ...JSON.parse(init.body), service_tier: 'priority' });
@@ -152,7 +172,7 @@ test('a child opt-out stays on its provider when switching away and back', async
   const { state, ask } = tree(t);
   const other = { provider: 'second', model: 'gpt-other' };
   const init = { ...post, body: JSON.stringify({ ...payload, model: other.model }) };
-  state.otherProfiles.second = { api: 'openai-responses' };
+  state.otherProfiles.second = { api: 'openai-responses', baseURL };
   state.channels.second = { namespace, sessions: [] };
   state.channels[provider].excluded = [sessionKey(provider, 'child')];
   assert.equal(await ask('child'), post);
@@ -163,9 +183,11 @@ test('a child opt-out stays on its provider when switching away and back', async
 
 test('inheritance cannot bypass child identity, request guards or missing live ownership', async t => {
   const { state, ask, live } = tree(t);
-  for (const patch of [{ purpose: 'summary' }, { model: 'other' }, { signal: AbortSignal.abort() }]) {
+  for (const patch of [{ purpose: 'summary' }, { signal: AbortSignal.abort() }]) {
     assert.equal(await ask('child', patch), post);
   }
+  const other = { ...post, body: JSON.stringify({ ...payload, model: 'other' }) };
+  assert.equal(await ask('child', { model: 'other' }, { init: other }), other);
   assert.equal(await ask('child', {}, { meta: { sessionId } }), post);
   const explicit = { ...post, body: JSON.stringify({ ...payload, service_tier: 'default' }) };
   assert.equal(await ask('child', {}, { init: explicit }), explicit);
@@ -203,7 +225,7 @@ test('only the outer object changes; preserve JSON bytes, tools, headers and abo
 
 test('concurrent chats using one endpoint do not share state', async t => {
   const { send, runtime } = fixture(t);
-  const inputs = Array.from({ length: 60 }, (_, i) => Object.freeze({ ...request, sessionId: i % 3 ? `other-${i}` : sessionId }));
+  const inputs = Array.from({ length: 60 }, (_, i) => loopRequest({ sessionId: i % 3 ? `other-${i}` : sessionId }));
   const results = await Promise.all(inputs.map(input => send({ input })));
   results.forEach((result, i) => assert.equal(tier(result), i % 3 ? undefined : 'priority'));
   assert.equal(runtime.fetch(url, post), post);
@@ -212,12 +234,81 @@ test('concurrent chats using one endpoint do not share state', async t => {
 test('skip other channels, non-GPT models, unscoped, one-shot and auxiliary requests', async t => {
   const { send } = fixture(t);
   for (const patch of [{ provider: 'other' }, { sessionId: undefined }, { purpose: 'session-title' },
-    { purpose: 'summary' }, { model: 'other' }, { signal: undefined }, { signal: AbortSignal.abort() }]) {
-    assert.equal(await send({ input: Object.freeze({ ...request, ...patch }) }), post);
+    { purpose: 'summary' }, { signal: undefined }, { signal: AbortSignal.abort() }]) {
+    assert.equal(await send({ input: loopRequest(patch) }), post);
   }
+  const other = { ...post, body: JSON.stringify({ ...payload, model: 'other' }) };
+  assert.equal(await send({ input: loopRequest({ model: 'other' }), init: other }), other);
   assert.equal(await send({ input: { ...request } }), post);
   const { toolHistory, ...oneShot } = request;
   assert.equal(await send({ input: Object.freeze(oneShot) }), post);
+});
+
+test('a frozen copy of a native request has no billing authority', async t => {
+  const { send } = fixture(t);
+  assert.equal(tier(await send()), 'priority');
+  assert.equal(await send({ input: Object.freeze({ ...request }) }), post);
+});
+
+test('if the live marker is absent or belongs to another runtime, do not infer it', async t => {
+  const { send, state } = fixture(t);
+  const loader = state.services.loader;
+  delete state.services.loader;
+  assert.equal(await send(), post);
+  const [entry] = loader.entries();
+  state.services.loader = loader;
+  const mod = entry.moduleNamespace;
+  entry.moduleNamespace = { ...mod, default: class OtherRuntime {} };
+  assert.equal(await send(), post);
+  entry.moduleNamespace = mod;
+  assert.equal(tier(await send()), 'priority');
+});
+
+test('do not authorize an earlier prepared address, even when metadata and fetch agree', async t => {
+  const { send, state, hooks } = fixture(t);
+  const old = 'https://stale.invalid/v1';
+  for (const prefix of ['', 'http://127.0.0.1:5000/bili/']) {
+    assert.equal(await send({ meta: { baseURL: old }, address: prefix + old + '/responses' }), post);
+  }
+  assert.equal(tier(await send()), 'priority');
+  state.profile.baseURL = old;
+  hooks['llm/adapters-updated']();
+  assert.equal(await send(), post);
+  assert.equal(tier(await send({ meta: { baseURL: old }, address: old + '/responses' })), 'priority');
+});
+
+test('revocation, route withdrawal and namespace changes during a stream take effect before fetch', async t => {
+  for (const change of [state => { state.channels = {}; }, state => { state.dormant = true; },
+    state => { state.row.settingsNs = 'shadow'; }]) {
+    const { state, stream, prepare, runtime } = fixture(t);
+    const pair = stream(request, async function* () {
+      prepare();
+      change(state);
+      yield runtime.fetch(url, post);
+    });
+    assert.equal((await Array.fromAsync(pair))[0], post);
+  }
+});
+
+test('each request observes its own preparation, including retries sharing a turn signal', async t => {
+  const { hooks, prepare, runtime, send, stream } = fixture(t);
+  const invoke = async () => (await Array.fromAsync(hooks['llm/stream'](request, async function* () {
+    prepare();
+    yield runtime.fetch(url, post);
+  })))[0];
+  assert.equal(await invoke(), post);
+  hooks['agent/request']({ agent: { id: 'another-session' }, signal: request.signal }, () => ({}));
+  assert.equal(await invoke(), post);
+  hooks['agent/request']({ agent: { id: sessionId }, signal: request.signal }, () => ({}));
+  hooks['llm/adapters-updated']();
+  assert.equal(await invoke(), post);
+  const step = stream(request, async function* () {
+    prepare();
+    hooks['llm/adapters-updated']();
+    yield runtime.fetch(url, post);
+  });
+  assert.equal((await Array.fromAsync(step))[0], post);
+  assert.equal(tier(await send()), 'priority');
 });
 
 test('validate current row ownership and protocol; settings failures preserve normal access', async t => {
@@ -239,8 +330,8 @@ test('validate current row ownership and protocol; settings failures preserve no
 });
 
 test('only the built-in OpenAI provider can inherit the catalog protocol', () => {
-  const allowed = routeGuard({ on() {}, llm: { listConfigurableProviders: () => [
-    { provider: 'openai', settingsNs: 'row', settingsPath: [] },
+  const allowed = routeGuard({ on() {}, llm: { listProviders: () => [{ id: 'openai' }, { id: 'other' }], listConfigurableProviders: () => [
+    { provider: 'openai', settingsNs: 'row', settingsPath: [], defaultBaseURL: 'https://api.openai.com/v1' },
     { provider: 'other', settingsNs: 'row', settingsPath: [] },
   ] }, settings: { describe: () => [{ ns: 'row', value: {} }] } });
   assert.equal(allowed('openai', 'row'), true);
@@ -279,7 +370,7 @@ test('recognize the exact Responses destination behind a local billion-context r
     assert.equal(await send({ address }), post);
   }
   const address = relay + url;
-  assert.equal(await send({ address, input: Object.freeze({ ...request, sessionId: 'not-enabled' }) }), post);
+  assert.equal(await send({ address, input: loopRequest({ sessionId: 'not-enabled' }) }), post);
   assert.equal(await send({ address, meta: { provider: 'other' } }), post);
   const explicit = { ...post, body: JSON.stringify({ ...payload, service_tier: 'default' }) };
   assert.equal(await send({ address, init: explicit }), explicit);

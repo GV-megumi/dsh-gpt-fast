@@ -1,15 +1,22 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { createPolicy } from './policy.js';
+
+const { choice, responsesEndpoint } = createPolicy();
 
 export function sessionKey(provider, sessionId) {
   return createHash('sha256').update(JSON.stringify([provider, sessionId])).digest('hex');
 }
 
-function choice(channel, provider, sessionId) {
-  const key = sessionKey(provider, sessionId);
-  if (channel.excluded?.includes(key)) return false;
-  if (channel.sessions.includes(key)) return true;
-  return undefined;
+// The marker is a module-local WeakSet. Use the actual LLM service's loaded
+// namespace, not a second copy or a guess based on a frozen request shape.
+function loopChecker(ctx) {
+  for (const entry of ctx.get('loader')?.entries() ?? []) {
+    if (entry.options.name !== '@deepseek-ai/dsh-llm') continue;
+    const mod = entry.moduleNamespace;
+    if (typeof mod?.default === 'function' && ctx.llm instanceof mod.default
+        && typeof mod.isAgentLoopRequest === 'function') return mod.isAgentLoopRequest;
+  }
 }
 
 // Ask DSH for the exact live tree, not a parentSession link: a normal fork
@@ -22,37 +29,26 @@ function followsRoot(ctx, channels, sessionId, routeAllowed) {
   const { provider, model } = root.model.current() ?? {};
   if (!provider || !/^gpt-/i.test(model) || !Object.hasOwn(channels, provider)) return false;
   const channel = channels[provider];
-  return choice(channel, provider, root.id) === true && routeAllowed(provider, channel.namespace);
+  return choice(channel, sessionKey(provider, root.id)) === true && routeAllowed(provider, channel.namespace);
 }
 
 function optedIn(ctx, channels, request, routeAllowed) {
-  const { provider, sessionId, model, purpose } = request;
-  if (!sessionId || !provider || purpose != null || !/^gpt-/i.test(model)) return false;
+  const { provider, sessionId, model, purpose, signal, endpoint } = request;
+  if (!sessionId || !provider || purpose != null || !/^gpt-/i.test(model) || !signal || signal.aborted) return false;
   if (!Object.hasOwn(channels, provider)) return false;
-  // The DSH agent loop supplies a frozen envelope, tool history and signal.
-  // Auxiliary calls can use the same session id, even without a purpose.
-  if (!Object.isFrozen(request) || !Object.isFrozen(request.messages) || !Array.isArray(request.messages)
-      || !Object.hasOwn(request, 'toolHistory') || !request.signal || request.signal.aborted) return false;
   const channel = channels[provider];
-  const enabled = choice(channel, provider, sessionId) ?? followsRoot(ctx, channels, sessionId, routeAllowed);
+  const enabled = choice(channel, sessionKey(provider, sessionId)) ?? followsRoot(ctx, channels, sessionId, routeAllowed);
   // Never substitute the root's identity or route into the child request.
-  return enabled && routeAllowed(provider, channel.namespace);
-}
-
-function responsesEndpoint(baseURL) {
-  try {
-    const url = new URL(baseURL);
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
-    return url.origin + url.pathname.replace(/\/$/, '') + '/responses';
-  } catch { /* Unfamiliar adapter: leave the request alone. */ }
+  return enabled && routeAllowed(provider, channel.namespace, endpoint);
 }
 
 function matchesEndpoint(url, endpoint) {
+  if (url.username || url.password) return false;
   if (url.origin + url.pathname === endpoint) return true;
   // billion-context keeps its fetch wrapper first. Our hook then sees the
   // loopback hop, not the SDK URL. Match its entire embedded destination.
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-  if (url.username || url.password || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return false;
+  if (!['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return false;
   return url.pathname === '/bili/' + endpoint || url.pathname === '/bili/responses/' + endpoint;
 }
 
@@ -119,16 +115,31 @@ function inScope(scope, call, next) {
 // global "current session", duplicate OpenAI client or second HTTP request.
 export function installPriority(ctx, channels, routeAllowed, runtime = globalThis) {
   const scope = new AsyncLocalStorage();
+  let isLoop;
+  // agent/request precedes prepareCall. The adapter can keep a withdrawn
+  // provider's credentials even if its replacement uses the same URL. Reject
+  // an attempt spanning a directory change, without touching the proposal.
+  const attempts = new WeakMap();
+  let generation = 0;
+  ctx.on('llm/adapters-updated', () => { generation++; });
+  ctx.on('agent/request', ({ agent, signal }, next) => {
+    if (agent?.id && signal && typeof signal === 'object') attempts.set(signal, { sessionId: agent.id, generation });
+    return next();
+  }, { prepend: true });
   ctx.on('llm/stream', (request, next) => {
     let enabled = false;
-    try { enabled = optedIn(ctx, channels(), request, routeAllowed); }
-    catch { /* Unavailable settings or live owner: preserve native handling. */ }
+    try {
+      isLoop ??= loopChecker(ctx);
+      const attempt = attempts.get(request.signal);
+      enabled = attempt?.generation === generation && attempt.sessionId === request.sessionId
+        && isLoop?.(request) === true && optedIn(ctx, channels(), request, routeAllowed);
+    } catch { /* Unavailable settings or live owner: preserve native handling. */ }
     if (!enabled) {
       // Also isolate nested auxiliary streams started by another listener.
       return scope.getStore() ? inScope(scope, undefined, next) : next();
     }
     const { provider, sessionId, model, signal } = request;
-    return inScope(scope, { provider, sessionId, model, signal }, next);
+    return inScope(scope, { provider, sessionId, model, signal, generation }, next);
   });
 
   ctx.on('llm-pi-ai/request-headers', (request, _headers, next) => {
@@ -147,9 +158,11 @@ export function installPriority(ctx, channels, routeAllowed, runtime = globalThi
     let active = true;
     function fastFetch(...args) {
       const call = active && scope.getStore();
-      if (call?.endpoint && !call.signal.aborted) {
+      if (call?.endpoint && call.generation === generation && !call.signal.aborted) {
         try {
-          const changed = withPriority(args[0], args[1], call);
+          // The adapter freezes its own snapshot in prepareCall(), potentially
+          // before a route swap. Compare that exact destination to the live grant.
+          const changed = optedIn(ctx, channels(), call, routeAllowed) && withPriority(args[0], args[1], call);
           if (changed) args[1] = changed;
         } catch { /* Malformed/unsupported input: preserve native handling. */ }
       }

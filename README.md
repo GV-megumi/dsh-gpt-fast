@@ -8,7 +8,16 @@ DeepSeek Harness（DSH）插件。在原生模型菜单里为当前会话开启�
 2. 在会话中选用该渠道的 GPT 模型（例如 `gpt-6.3-astra`）。点击输入框下方的模型名，在推理等级下方打开 **Fast**。
 3. 模型名旁出现闪电后，下一次符合条件的请求会申请优先处理。关掉会话的 **Fast**，跟随它的子智能体也会停用。关闭渠道的 **Fast 模式** 则清除该渠道所有会话的选择。
 
-默认全部关闭。手动选择按「渠道 + 会话」保存：同一渠道的不同 GPT 模型沿用该选择，其他渠道和独立会话不会共享。停用插件会停止修改请求，但不主动删除已保存的选择。
+## 新会话记住上次选择
+
+**每个渠道分别记住最后一次在主会话里手动切换的结果。** 只有真正创建独立会话时才复制一次，之后各自保存。查看旧会话不会更新默认值，重启后也一样。同一渠道的不同 GPT 模型共用会话选择。
+
+例如，会话 1 和 2 起初都关闭。在 1 中开启后，新建的 3 开启；回到 2 时它仍关闭，再新建的 4 仍开启。在 4 中手动关闭后，新建的 5 关闭，1 和 3 仍开启。
+
+- 首次安装默认关闭。从旧版升级会保留各会话的选择，但不能从旧记录推断最后一次操作。升级后第一次手动切换才会建立默认值。
+- 如果 DSH 点击「新建」时复用了以前的空白会话，仍按旧会话处理。恢复、清空、压缩、普通分叉、侧聊、回退或派发子智能体都不会套用新会话默认值。
+- 单独切换子智能体或恢复跟随不会更新默认值。关闭渠道许可会同时清除该渠道的默认值与会话选择。停用插件不主动清除设置。
+- 读取设置失败时不显示旧闪电。可在模型菜单重试，或用关闭操作停止申请优先处理；如果此时有其他窗口修改过设置，需要刷新后再操作。
 
 **闪电表示已选择 Fast，不是服务端确认。** 服务商或中转渠道可能忽略、拒绝或额外计费。如果渠道不支持，请关闭 Fast 后重试。插件不会自动降级重发。
 
@@ -24,7 +33,7 @@ DeepSeek Harness（DSH）插件。在原生模型菜单里为当前会话开启�
 适用于 DSH `^0.4.0-rc.1`，已在 `0.4.0-rc.1` 上做离线适配器测试。打开 **插件 → 添加插件**，填入 [GitHub Release](https://github.com/GV-megumi/dsh-gpt-fast/releases) 的 `.tgz` 安装包地址：
 
 ```text
-https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.2/dsh-gpt-fast-0.1.2.tgz
+https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.3/dsh-gpt-fast-0.1.3.tgz
 ```
 
 会话指纹需要浏览器的 Web Crypto，请使用桌面客户端、localhost 或 HTTPS 页面。新建渠道请先保存；非 Responses 渠道或非 `gpt-` 模型不会提供会话入口。请勿与接管同一路由的其他 Fast 插件叠加使用。
@@ -32,10 +41,10 @@ https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.2/dsh-gpt-fast-
 ## 请求与数据
 
 - 适配 DSH 原生 pi-ai 的 OpenAI Responses 流式对话。对匹配的请求只在最外层补充优先处理参数 `"service_tier":"priority"`。已有服务等级时不覆盖，不更改模型名、推理等级、工具调用、历史消息或响应流。
-- DSH 当前没有开放请求体编辑事件。插件通过 `llm/stream` 的异步上下文和 `llm-pi-ai/request-headers` 的请求元数据限定范围，在主进程包装 `fetch`，仅检查匹配地址的 POST。无额外代理端口、认证流程、标记请求头或额外模型请求。停用后包装失效。
+- DSH 当前没有开放请求体编辑事件。插件在 `agent/request` 记录准备时的渠道目录版本，在 `llm/stream` 验证 DSH 原生对话标记，并在发送前核对 `llm-pi-ai/request-headers` 的实际地址和当前生效渠道。准备期间渠道目录发生切换时，本次不添加 Fast，即使两个渠道地址相同。主进程只对匹配范围内的 `fetch` POST 补参数，无额外代理端口、认证流程、标记请求头或额外模型请求。停用后包装失效。
 - 支持直连和 `billion-context` 的本机回环转发。仅在转发路径内的协议、主机及路径与当前渠道的 Responses 地址完全一致时添加参数，不改写地址或绕过转发。`/v1/messages` 不在范围内。
 - 默认跳过无会话、辅助用途、非对话、非标准请求体和不匹配的请求。若未来 DSH 或 SDK 改变请求格式，插件可能不再添加参数。登录、原生重试、工具 ID 回放和流式解析仍归 DSH 处理。
-- 插件使用 DSH 自带设置同步渠道标识、配置命名空间和显式选择的会话指纹（SHA-256，包括单独关闭的子智能体）。默认跟随不写入子会话指纹，不保存会话原文、原始会话 ID、请求体或密钥。关闭渠道许可可清空相应指纹。
+- 插件使用 DSH 自带设置同步渠道标识、配置命名空间、新会话默认值和会话指纹（SHA-256，包括自动开启的新会话、单独关闭的子智能体）。默认跟随不写入子会话指纹，不保存会话原文、原始会话 ID、请求体或密钥。关闭渠道许可可清空相应指纹。
 
 ## 开发与验证
 
@@ -47,12 +56,16 @@ npm test
 npm pack --dry-run
 ```
 
-可选集成检查：在设置了 `DSH_INSTALL_DIR` 的独立 DSH Node 进程执行 `test/dsh-smoke.mjs`。桌面版要用能读取 ASAR 的应用运行时（`ELECTRON_RUN_AS_NODE=1`）。若 `DSH_PROFILE_DIR` 对应的配置中已安装 `billion-context`，可另起进程执行 `test/dsh-smoke.mjs --bili`，用其真实拦截器将请求交给临时回环接收器。两种测试使用合成的智能体树、内存设置、离线响应和本机 DSH 适配器，核对主子会话开关、历史工具调用配对和单独停用插件后的请求体。不使用真实渠道或 API 密钥。
+从源码使用须先运行 `npm run build`，将共享判断和客户端入口合成 `dist/client.js`。测试和打包会自动构建；GitHub 安装包已包含产物，无需用户构建。
+
+可选集成检查：在设置了 `DSH_INSTALL_DIR` 的独立 DSH Node 进程执行 `test/dsh-smoke.mjs`。桌面版要用能读取 ASAR 的应用运行时（`ELECTRON_RUN_AS_NODE=1`）。若 `DSH_PROFILE_DIR` 对应的配置中已安装 `billion-context`，可另起进程执行 `test/dsh-smoke.mjs --bili`，用其真实拦截器将请求交给临时回环接收器。两种测试使用真实 Cordis 加载器、合成的智能体树、内存设置、离线响应和本机 DSH 适配器，核对新旧会话、主子会话、同名渠道热切换、历史工具调用配对和单独停用插件后的请求体。不使用真实渠道或 API 密钥。
 
 ## English
 
 In **Settings → Models**, click **Edit** on a saved OpenAI Responses provider and turn on **Fast mode**. This switch saves immediately, independently of Apply and Cancel. Then click a GPT model name in the composer and toggle **Fast** for this chat. The bolt indicates an opt-in, not a promise of speed. The provider may charge extra, ignore the request or reject it. Turning off provider permission clears that provider's chat selections.
 
-Local subagents follow the main chat's current Fast choice on each request, including nested delegations. Both active routes must qualify. An explicit child choice overrides inheritance on that provider until you select **Follow main chat again**. Ordinary forks, side chats and external agents do not inherit. Priority charges can apply to each child request.
+Each provider remembers the last manual main-chat toggle across restarts. A newly created independent chat takes a one-time snapshot. Opening old chats, including reused blank chats, does not change their settings or the default. Upgrading preserves existing choices and starts with no default opt-in until you toggle Fast. Revoking provider permission also clears this default.
 
-The plugin adds `service_tier: priority` to eligible native requests without taking over authentication, tools, streaming or retries. It uses a scoped fetch wrapper and stores provider identifiers and chat fingerprints in DSH settings. No added telemetry or model calls. Install the `.tgz` asset from GitHub Releases.
+Local subagents follow the main chat's current Fast choice on each request, including nested delegations. Both active routes must qualify. An explicit child choice overrides inheritance on that provider until you select **Follow main chat again**, without changing the new-chat default. Ordinary forks, side chats and external agents do not inherit. Priority charges can apply to each child request.
+
+The plugin adds `service_tier: priority` to eligible native requests without taking over authentication, tools, streaming or retries. It uses a scoped fetch wrapper and stores provider identifiers, defaults and chat fingerprints in DSH settings. No added telemetry or model calls. Install the `.tgz` asset from GitHub Releases.

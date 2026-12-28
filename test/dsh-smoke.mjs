@@ -6,25 +6,29 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { apply, Config } from '../index.js';
+import { apply, Config, inject } from '../index.js';
+import { createPolicy } from '../policy.js';
 import { sessionKey } from '../request.js';
 
 const requireDSH = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const load = name => import(pathToFileURL(requireDSH.resolve('@deepseek-ai/' + name)).href);
 const { Context } = await load('cordis');
-const { LlmRuntime, markAgentLoopRequest } = await load('dsh-llm');
+const { Loader } = await load('cordis-plugin-loader');
+const { agentEvents } = await load('dsh-agent');
+const { markAgentLoopRequest } = await load('dsh-llm');
 const { SettingsForms } = await load('dsh-settings');
 const { updateVolatile } = await load('cosmokit');
-const pi = await load('dsh-llm-pi-ai');
 const ctx = new Context();
 const provider = 'demo', model = 'gpt-6.3-astra';
 const relay = process.argv.includes('--bili');
 const endpoint = 'https://example.invalid/v1/responses';
+const overlay = 'https://overlay.invalid/v1/responses';
+let expectedEndpoint = endpoint;
 const calls = [];
 const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
 const original = globalThis.fetch;
 const capture = async (url, init) => {
-  assert.equal(String(url), endpoint);
+  assert.equal(String(url), expectedEndpoint);
   calls.push(JSON.parse(init.body));
   const item = { id: 'msg_example', type: 'message', role: 'assistant', status: 'in_progress', content: [] };
   const part = { type: 'output_text', text: '', annotations: [] };
@@ -50,13 +54,13 @@ const capture = async (url, init) => {
 async function setupRelay() {
   const resolve = createRequire(join(process.env.DSH_PROFILE_DIR, 'package.json')).resolve;
   const { installDshIntercepts } = await import(pathToFileURL(resolve('billion-context/dsh')).href);
-  const target = '/bili/' + endpoint;
+  const target = () => '/bili/' + expectedEndpoint;
   const server = createServer(async (req, res) => {
     try {
-      assert.equal(req.url, target);
+      assert.equal(req.url, target());
       assert.equal(req.method, 'POST');
       const body = Buffer.concat(await Array.fromAsync(req)).toString();
-      const reply = await capture(endpoint, { body });
+      const reply = await capture(expectedEndpoint, { body });
       res.writeHead(200, Object.fromEntries(reply.headers));
       res.end(await reply.text());
     } catch (error) {
@@ -69,7 +73,7 @@ async function setupRelay() {
   try {
     const origin = 'http://127.0.0.1:' + server.address().port;
     globalThis.fetch = (input, init) => {
-      assert.equal(String(input), origin + target);
+      assert.equal(String(input), origin + target());
       return original(input, init);
     };
     installDshIntercepts({ origin });
@@ -117,7 +121,10 @@ function settingsFixture(config, providers) {
   forms.describe = () => [{ ns, revision }, { ns: 'llm-pi-ai', value: { providers } }];
   const path = ['channels', provider];
   return {
-    forms,
+    forms, entry, configEditor,
+    click: (id, value, child = false) => forms.mutate(ns, [{ op: 'set', path,
+      value: createPolicy().manualChoice(config.channels.get()[provider], sessionKey(provider, id), value, child),
+    }], revision),
     allow: (sessions, expected = revision, excluded) => forms.mutate(ns, [
       { op: 'set', path, value: { namespace: 'llm-pi-ai', sessions, ...(excluded && { excluded }) } },
     ], expected),
@@ -125,13 +132,19 @@ function settingsFixture(config, providers) {
   };
 }
 
-async function send(sessionId) {
-  const tools = [{ name: 'example', description: 'Test', parameters: { type: 'object', properties: {} } }];
+async function prepare(sessionId) {
   const signal = AbortSignal.timeout(5000);
-  const call = await ctx.llm.prepareCall({ provider, model }, signal);
+  const config = await agentEvents(ctx, { id: sessionId }).waterfall('agent/request',
+    { signal, turn: 1, step: 1 }, () => Promise.resolve(Object.freeze({ provider, model })));
+  return { signal, call: await ctx.llm.prepareCall(config, signal) };
+}
+
+async function send(sessionId, options = {}) {
+  const tools = [{ name: 'example', description: 'Test', parameters: { type: 'object', properties: {} } }];
+  const { signal, call } = options.prepared ?? await prepare(sessionId);
   const request = markAgentLoopRequest(Object.freeze({ ...call.config, sessionId, messages: Object.freeze(messages),
     tools, toolHistory: { tools, updates: [] }, signal }));
-  const chunks = await Array.fromAsync(call.stream(request));
+  const chunks = await Array.fromAsync(call.stream(options.unmarked ? Object.freeze({ ...request }) : request));
   const finish = chunks.at(-1);
   assert.equal(finish?.reason?.kind, 'stop', JSON.stringify(finish?.reason));
   return calls.at(-1);
@@ -141,7 +154,13 @@ let stopRelay;
 try {
   if (relay) stopRelay = await setupRelay();
   else globalThis.fetch = capture;
-  new LlmRuntime(ctx);
+  // Resolve the *host* module as production does. No second LLM package or
+  // local replacement for its process-private agent-loop identity marker.
+  await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href });
+  const loader = ctx.get('loader');
+  await loader.create({ id: 'llm', name: '@deepseek-ai/dsh-llm' });
+  await loader.await();
+  assert.equal(loader.resolve('llm').moduleNamespace.markAgentLoopRequest, markAgentLoopRequest);
   ctx.provide('credentials', { resolve: async () => ({ value: 'offline-fixture' }) });
   const providers = { [provider]: {
     apiKeyEnv: 'TEST_FIXTURE', baseURL: 'https://example.invalid/v1', api: 'openai-responses', models: [{ id: model }],
@@ -149,19 +168,50 @@ try {
   const config = Config({});
   const settings = settingsFixture(config, providers);
   ctx.provide('settings', settings.forms);
+  ctx.provide('configEditor', settings.configEditor);
   const root = { id: 'alpha', model: { current: () => ({ provider, model }) } };
   const child = { id: 'child' };
   const agents = new Map([root, child, { id: 'beta' }].map(agent => [agent.id, agent]));
   ctx.provide('agents', { get: id => agents.get(id) });
   ctx.provide('subagents', { rootOf: agent => agent === child ? root : agent });
-  pi.apply(ctx, pi.Config({ providers }));
+  await loader.create({ id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } });
+  await loader.await();
   const baseline = await send('alpha');
   const childBaseline = await send('child');
-  const plugin = ctx.plugin(function fastScope() {});
-  apply(plugin.ctx, config);
+  const plugin = ctx.plugin({ inject, apply(scope) {
+    Object.defineProperty(scope.fiber, 'entry', { value: settings.entry, configurable: true });
+    apply(scope, config);
+  } });
+  await plugin;
   assert.deepEqual(await send('alpha'), baseline);
   await settings.allow([]);
   assert.deepEqual(await send('alpha'), baseline);
+  // Exercise the registered serial creation listener and the same revisioned
+  // settings path used by a click. No real session data or UI is opened.
+  const open = (id, source = 'startup', patch = {}) => agentEvents(ctx, {
+    id, session: { header: { id, isSeeded: false, ...patch } },
+  }).serial('agent/created', { source });
+  await open('alpha');
+  await open('beta');
+  await settings.click('alpha', true);
+  await open('three');
+  await open('beta', 'resume');
+  await settings.click('child', false, true);
+  await open('four');
+  await open('fork', 'startup', { isSeeded: true });
+  await open('new-child', 'startup', { origin: 'subagent', parentSession: 'alpha' });
+  const tiers = async ids => {
+    const results = [];
+    for (const id of ids) results.push((await send(id)).service_tier);
+    return results;
+  };
+  assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'fork', 'new-child']),
+    ['priority', undefined, 'priority', 'priority', undefined, undefined], 'new chat snapshot');
+  await settings.click('four', false);
+  await open('five');
+  await open('three', 'resume');
+  assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'five']),
+    ['priority', undefined, 'priority', undefined, undefined], 'default off is not retroactive');
   const enabled = [sessionKey(provider, 'alpha')];
   await settings.allow(enabled);
   await assert.rejects(settings.allow([], 0), { name: 'SettingsConflictError' });
@@ -170,6 +220,34 @@ try {
   assert.equal(fast.service_tier, 'priority', 'missing priority on the enabled chat');
   assert.deepEqual(fast, { ...baseline, service_tier: 'priority' });
   assert.equal(normal.service_tier, undefined);
+  const copied = await send('alpha', { unmarked: true });
+  loader.builtins.shadow = { inject: ['piAiProviders'], apply(owner) {
+    owner.piAiProviders.register(provider, { ...providers[provider], baseURL: 'https://overlay.invalid/v1' });
+  } };
+  await loader.create({ id: 'overlay', name: 'cordis:shadow' });
+  await loader.await();
+  expectedEndpoint = overlay;
+  const shadow = await send('alpha');
+  const prepared = await prepare('alpha');
+  loader.remove('overlay');
+  await loader.await();
+  const stale = await send('alpha', { prepared });
+  expectedEndpoint = endpoint;
+  const restored = await send('alpha');
+  assert.deepEqual([copied, shadow, stale, restored].map(b => b.service_tier),
+    [undefined, undefined, undefined, 'priority'], 'unmarked / shadow / old prepared / restored');
+  // A different provider row may use exactly the same URL, but its own
+  // credential reference. A prepared call still targets that prior row.
+  loader.builtins.sameURL = { inject: ['piAiProviders'], apply(owner) {
+    owner.piAiProviders.register(provider, { ...providers[provider], apiKeyEnv: 'SECOND_FIXTURE' });
+  } };
+  await loader.create({ id: 'shared', name: 'cordis:sameURL' });
+  await loader.await();
+  const shared = await prepare('alpha');
+  loader.remove('shared');
+  await loader.await();
+  assert.deepEqual(await send('alpha', { prepared: shared }), baseline, 'same URL, obsolete row');
+  assert.deepEqual(await send('alpha'), fast, 'fresh request after shared URL overlay');
   const ids = fast.input.filter(item => item.call_id).map(item => item.call_id);
   assert.deepEqual(ids, [callId, callId]);
   const inherited = { ...childBaseline, service_tier: 'priority' };
@@ -199,7 +277,7 @@ try {
   if (!relay) assert.equal(globalThis.fetch, capture, 'fetch was not restored');
   assert.deepEqual(await send('alpha'), baseline, 'root still received priority after disable');
   assert.deepEqual(await send('child'), childBaseline, 'child still received priority after disable');
-  assert.equal(calls.length, 19);
+  assert.equal(calls.length, 36);
   console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
     'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {

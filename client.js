@@ -1,17 +1,20 @@
-// Classic DSH client entry. No client packages are loaded beyond host React.
+// Classic DSH client entry. build-client.mjs supplies both pure factories.
 window.__ModuleLoader__.load({
   id: 'dsh-gpt-fast',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    const policy = createPolicy();
+    const { choice, manualChoice, routeEndpoint } = policy;
+    const { channelState, rootStatus, watchRoutes } = createClientState(policy);
     const NS = 'dsh-gpt-fast';
     const PI = 'llm-pi-ai';
     const messages = {
       zh: {
         allow: 'Fast 模式',
-        revoke: '关闭会清除此渠道所有会话的 Fast 设置。',
+        revoke: '关闭会清除此渠道的会话选择和新会话默认值。',
         fast: 'Fast',
-        usage: '从下次请求起申请优先处理。子智能体默认跟随，可能额外收费。',
+        usage: '本渠道新会话沿用这次选择，旧会话不变。子智能体默认跟随，可能额外收费。',
         following: 'Fast · 跟随主会话',
         childUsage: '单独切换只影响这个子智能体在当前渠道的请求，可能额外收费。',
         restore: '恢复跟随主会话',
@@ -19,6 +22,7 @@ window.__ModuleLoader__.load({
         retry: 'Fast · 读取失败，重试',
         unknown: 'Fast · 主会话状态未知',
         optOut: '仅为此子智能体关闭 Fast',
+        turnOff: '关闭 Fast 并取消新会话默认开启',
         on: '已开启 Fast 模式',
         saving: '正在保存…',
         failed: 'Fast 设置未能保存，请核对开关状态后重试。',
@@ -27,9 +31,9 @@ window.__ModuleLoader__.load({
       },
       en: {
         allow: 'Fast mode',
-        revoke: 'Turning this off clears Fast for all chats on this provider.',
+        revoke: 'Turning this off clears chat choices and the new-chat default for this provider.',
         fast: 'Fast',
-        usage: 'Request priority starting with the next request. Subagents follow by default. Extra charges may apply.',
+        usage: 'New chats on this provider start with this choice. Existing chats are unchanged. Subagents follow by default. Extra charges may apply.',
         following: 'Fast · Follows main chat',
         childUsage: 'Override Fast only for this subagent on this provider. Extra charges may apply.',
         restore: 'Follow main chat again',
@@ -37,6 +41,7 @@ window.__ModuleLoader__.load({
         retry: 'Fast · Read failed. Retry',
         unknown: 'Fast · Main chat unavailable',
         optOut: 'Turn off Fast for this subagent',
+        turnOff: 'Turn off Fast for this chat and new chats',
         on: 'Fast mode is on',
         saving: 'Saving…',
         failed: 'Could not save Fast mode. Check the switch and try again.',
@@ -102,17 +107,6 @@ window.__ModuleLoader__.load({
       return input && result?.input === input ? result.key : undefined;
     }
 
-    function profileOf(view, namespace, provider) {
-      const value = view?.namespaces.find(row => row.ns === namespace)?.value;
-      // Standalone rows expose their volatile fields directly. The host
-      // verifies the registered provider and its namespace again at dispatch.
-      return namespace === PI ? value?.providers?.[provider] : value;
-    }
-
-    function supportsResponses(provider, profile) {
-      return profile && (profile.api === 'openai-responses' || (provider === 'openai' && profile.api == null));
-    }
-
     // Display only. An ordinary fork has a parent too, but starts its own
     // tree. The host independently authorizes inheritance with rootOf().
     function mainChat(byId, sessionId, parent) {
@@ -129,43 +123,26 @@ window.__ModuleLoader__.load({
       return undefined; // Incomplete or inconsistent child address.
     }
 
-    function channelFor(state, view, provider, model) {
-      const channels = state.value?.channels;
-      if (state.status !== 'ready' || !channels || !Object.hasOwn(channels, provider) || !/^gpt-/i.test(model)) return;
-      const channel = channels[provider];
-      if (supportsResponses(provider, profileOf(view, channel.namespace, provider))) return channel;
-    }
-
-    function choice(channel, key) {
-      if (!key || !channel) return;
-      if (channel.excluded?.includes(key)) return false;
-      if (channel.sessions.includes(key)) return true;
-    }
-
-    function withChoice(channel, key, value) {
-      const sessions = channel.sessions.filter(item => item !== key);
-      const excluded = (channel.excluded ?? []).filter(item => item !== key);
-      if (value === true) sessions.push(key);
-      if (value === false) excluded.push(key);
-      return { ...channel, sessions, excluded };
-    }
-
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, messages), 'dsh-gpt-fast: translations');
       const form = ctx.configForms.get(NS);
       const settings = ctx.configForms.describe();
+      const directory = watchRoutes(ctx, settings);
 
       function useFast({ sessionId, useSession, useSessions }, provider, model) {
         const state = useSource(form);
-        const { view } = useSource(settings);
-        const channel = channelFor(state, view, provider, model);
-        const key = useSessionKey(channel && provider, sessionId);
-        const own = choice(channel, key);
+        const mirror = useSource(settings);
+        const routes = useSource(directory);
+        const resolved = channelState(state, mirror, routes, provider, model);
+        // A stale grant can only be used for a revision-checked opt-out.
+        const channel = resolved.channel ?? resolved.saved;
+        const key = useSessionKey(provider, sessionId);
+        const own = choice(resolved.channel, key);
         const parent = useSession(s => s.subagent?.address.parentSessionId);
         const root = useSessions(s => mainChat(s.byId, sessionId, parent));
         const child = root !== null;
         const follows = child && own === undefined;
-        const read = channel && root;
+        const read = resolved.channel && root;
         const selection = useSessions(s => read ? s.projectionsBySession[read]?.values.modelSelection?.next : null);
         const status = useSessions(s => read ? s.projectionsBySession[read]?.state : null);
         const [failedRead, setFailedRead] = React.useState(null);
@@ -178,16 +155,17 @@ window.__ModuleLoader__.load({
           // as a status too; never automatically retry a failed request.
           if (follows && read && selection === undefined && (status == null || status === 'idle')) refresh();
         }, [follows, read, selection, status, refresh]);
-        const source = selection && channelFor(state, view, selection.provider, selection.model);
+        const source = selection && channelState(state, mirror, routes, selection.provider, selection.model).channel;
         const sourceKey = useSessionKey(source && selection.provider, read);
         let unknown;
-        if (follows && channel && key !== null && (!key || !selection || (source && !sourceKey))) {
-          const failed = read && (status === 'error' || failedRead === read);
-          const waiting = read && selection === undefined && (status == null || ['idle', 'loading'].includes(status));
-          const loading = !key || (waiting && !failed) || (source && sourceKey === undefined);
-          unknown = { loading, retry: failed ? refresh : undefined };
+        const rootState = read && rootStatus(status, failedRead === read, !!selection);
+        if (resolved.failed) {
+          unknown = { retry: directory.retry };
+        } else if (follows && channel && key !== null && (!key || rootState !== 'ready' || (source && !sourceKey))) {
+          const loading = !key || rootState === 'loading' || (source && sourceKey === undefined);
+          unknown = { loading, retry: rootState === 'error' ? refresh : undefined };
         }
-        const checked = own ?? (choice(source, sourceKey) === true);
+        const checked = !unknown && (own ?? (choice(source, sourceKey) === true));
         return { state, channel, key, checked, child, follows, unknown };
       }
 
@@ -232,8 +210,8 @@ window.__ModuleLoader__.load({
           h('span', { className: 'gpt-fast-copy' }, label),
           pending && h('span', { role: 'status', className: 'gpt-fast-hint' }, t('saving')),
           h('span', { className: 'gpt-fast-track', 'aria-hidden': true }, h('span', { className: 'gpt-fast-thumb' }))),
-          unknown && !unknown.loading && h('button', { type: 'button', role: 'menuitem', className: 'gpt-fast-control gpt-fast-menu',
-            disabled: !!(locked || unavailable || pending), title: unavailable, onClick: () => save(change) }, t('optOut')),
+          unknown && !unknown.loading && change && h('button', { type: 'button', role: 'menuitem', className: 'gpt-fast-control gpt-fast-menu',
+            disabled: !!(locked || unavailable || pending), title: unavailable, onClick: () => save(change) }, t(child ? 'optOut' : 'turnOff')),
           reset && h('button', { type: 'button', role: 'menuitem', className: 'gpt-fast-control gpt-fast-menu',
             disabled: !!(locked || unavailable || pending), onClick: () => save(reset) }, t('restore')),
           failed && !menu && h('span', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)' } }, t('failed')));
@@ -241,14 +219,21 @@ window.__ModuleLoader__.load({
 
       function ProviderCard({ provider: row, configured, t }) {
         const state = useSource(form);
-        const { view } = useSource(settings);
-        if (!configured || state.status !== 'ready') return null;
+        const mirror = useSource(settings);
+        const routes = useSource(directory);
+        if (!configured) return null;
+        if (mirror.error != null || routes.status === 'error') {
+          return h('div', { className: 'gpt-fast-provider' }, h('style', null, style), h('button', {
+            type: 'button', className: 'gpt-fast-control gpt-fast-card', onClick: directory.retry,
+          }, t('retry')));
+        }
+        if (state.status !== 'ready' || routes.status !== 'ready' || state.revision < routes.revision) return null;
         const provider = row.provider;
-        const ns = view?.namespaces.find(item => item.ns === row.settingsNs);
-        const profile = row.settingsPath.reduce((obj, key) => obj?.[key], ns?.value);
+        const live = routes.rows.get(provider);
+        if (!live || live.settingsNs !== row.settingsNs || JSON.stringify(row.settingsPath) !== JSON.stringify(live.settingsPath)) return null;
         const checked = Object.hasOwn(state.value.channels, provider)
           && state.value.channels[provider].namespace === row.settingsNs;
-        const supported = !row.error && supportsResponses(provider, profile);
+        const supported = routeEndpoint(live, row.settingsNs, mirror.view?.namespaces);
         if (!supported && !checked) return null;
         return h('div', { className: 'gpt-fast-provider', key: provider },
           h(Control, { t, provider, state, checked,
@@ -260,13 +245,13 @@ window.__ModuleLoader__.load({
         const selection = useSource(directory);
         const { provider, model } = selection.current || {};
         const { state, channel, key, checked, child, follows, unknown } = useFast(props, provider, model);
-        if (!channel) return null;
-        const nextChoice = unknown ? false : !checked ? true : child ? false : undefined;
+        if (!channel && !unknown) return null;
+        const nextChoice = !unknown && !checked;
         return h(Control, { key: JSON.stringify([provider, sessionId]), t, provider, state, checked, menu: true, child, follows, unknown,
           locked: locked || !key || selection.routable !== true || !!selection.pending,
           reason: key === null ? t('insecure') : undefined, reportFailure,
-          change: key && withChoice(channel, key, nextChoice),
-          reset: child && !follows ? withChoice(channel, key, undefined) : undefined });
+          change: channel && key && manualChoice(channel, key, nextChoice, child),
+          reset: child && !follows && !unknown ? manualChoice(channel, key, undefined, true) : undefined });
       }
 
       function ActiveMark(props) {
@@ -304,6 +289,6 @@ window.__ModuleLoader__.load({
       register('conversation.input.model.label', { priority: -10 }, ModelLabel);
     }
 
-    return { inject: ['slots', 'locale', 'configForms', 'modelDirectories', 'sessions'], apply };
+    return { inject: ['slots', 'locale', 'configForms', 'modelDirectories', 'sessions', 'remote', 'remote:llm'], apply };
   },
 });
