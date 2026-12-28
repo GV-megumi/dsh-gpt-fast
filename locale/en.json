@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GPT Fast toggle",
+    "description": "In Settings → Models, turn on Allow Fast mode for an OpenAI Responses provider. Click the GPT model name in the composer to switch Fast on for a chat. The bolt indicates a preference, not a speed guarantee. Priority may cost extra or be unsupported. Off by default. Revoking a provider clears all its chat selections. Uses native requests and sign-in, saving only provider identifiers and chat fingerprints. Disabling the plugin stops priority injection."
+  }
+}
