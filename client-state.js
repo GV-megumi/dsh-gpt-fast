@@ -24,6 +24,20 @@ export function createClientState(policy) {
     return state.supported && state.grant ? { channel: state.grant } : {};
   }
 
+  function openBlank(session, id) {
+    return session.sessionId === id && session.openState === 'open' && session.blank === true
+      && !session.running && !session.removed && !session.subagent && !session.promptAttempted && !session.awaitingFirstTurn;
+  }
+
+  // undefined leaves inheritance intact. null means that the current key or
+  // blank flag isn't ready yet. A failed digest (key === null) is not pending.
+  function chatChoice(channel, key, open, eligible) {
+    if (channel && key === undefined) return null;
+    const saved = policy.choice(channel, key);
+    if (saved !== undefined || !key || !open || channel?.newChats !== true) return saved;
+    return typeof eligible === 'boolean' ? eligible : null;
+  }
+
   function rootStatus(status, lastFailure, hasSelection) {
     if (status === 'loading') return 'loading';
     if (status === 'error' || (lastFailure && status !== 'ready')) return 'error';
@@ -92,5 +106,5 @@ export function createClientState(policy) {
     };
   }
 
-  return { providerState, channelState, rootStatus, watchRoutes };
+  return { providerState, channelState, openBlank, chatChoice, rootStatus, watchRoutes };
 }

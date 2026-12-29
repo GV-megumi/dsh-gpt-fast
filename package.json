@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-fast",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Choose priority processing for GPT chats and their local subagents in the native DeepSeek Harness model menu.",
   "author": "GV-megumi",
   "license": "MIT",
@@ -21,7 +21,7 @@
     "check": "npm run build && node --check index.js && node --check request.js && node --check dist/client.js",
     "test": "npm run check && node --test test/*.test.js"
   },
-  "dependencies": { "@deepseek-ai/schemastery": "3.21.0" },
+  "dependencies": { "@deepseek-ai/schemastery": "3.21.0", "zod": "4.6.6" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

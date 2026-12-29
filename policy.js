@@ -7,8 +7,8 @@ export function createPolicy() {
     if (channel.sessions?.includes(key)) return true;
   }
 
-  // Only a manual main-chat change sets the next-chat default. In particular
-  // this flag is never a fallback for an unknown session fingerprint.
+  // Only a manual main-chat change sets the default. Persist OFF as well:
+  // a deliberate opt-out in a blank chat is not the same as no choice.
   function manualChoice(channel, { key, target, action }) {
     const follow = target === 'child' && action === 'follow';
     if (!key || !['chat', 'child'].includes(target) || (!follow && !['enable', 'disable'].includes(action))) {
@@ -17,7 +17,7 @@ export function createPolicy() {
     const sessions = (channel.sessions ?? []).filter(item => item !== key);
     const excluded = (channel.excluded ?? []).filter(item => item !== key);
     if (action === 'enable') sessions.push(key);
-    if (target === 'child' && action === 'disable') excluded.push(key);
+    if (action === 'disable') excluded.push(key);
     return { ...channel, sessions, excluded, ...(target === 'chat' ? { newChats: action === 'enable' } : {}) };
   }
 

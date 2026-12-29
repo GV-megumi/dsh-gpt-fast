@@ -5,7 +5,7 @@ import { createPolicy } from '../policy.js';
 import { createClientState } from '../client-state.js';
 
 const policy = createPolicy();
-const { providerState, channelState, rootStatus, watchRoutes } = createClientState(policy);
+const { providerState, channelState, openBlank, chatChoice, rootStatus, watchRoutes } = createClientState(policy);
 const provider = 'gpt-route', model = 'gpt-6.3-astra', ns = 'llm-pi-ai';
 const active = { provider, settingsNs: ns, settingsPath: ['providers', provider] };
 const overlay = { provider, settingsNs: 'other', settingsPath: [] };
@@ -17,6 +17,41 @@ const mirror = { status: 'ready', error: null, view: { namespaces: [
   { ns: 'other', value: { ...profile, baseURL: 'https://other.invalid/v1' } },
 ] } };
 const routes = row => ({ status: 'ready', rows: new Map([[provider, row]]) });
+
+test('menu and bolt follow the current channel only in a confirmed live blank', () => {
+  const session = { sessionId: 'B', openState: 'open', blank: true };
+  const live = openBlank(session, 'B');
+  assert.equal(live, true);
+  assert.equal(chatChoice(grant, 'B', live, true), true);
+  assert.equal(chatChoice({ ...grant, newChats: false }, 'B', live, true), undefined);
+  assert.equal(chatChoice(grant, 'B', live, undefined), null, 'wait for the host instead of guessing');
+  assert.equal(chatChoice(grant, 'B', live, false), false, 'a fork can look blank');
+  assert.equal(chatChoice(undefined, 'B', live, true), undefined, 'no active grant');
+  for (const patch of [{ sessionId: 'A' }, { openState: 'loading' }, { running: true }, { removed: true },
+    { promptAttempted: true }, { awaitingFirstTurn: true }, { subagent: {} }, { blank: false }]) {
+    const inactive = openBlank({ ...session, ...patch }, 'B');
+    assert.equal(inactive, false);
+    assert.equal(chatChoice(grant, 'B', inactive, true), undefined);
+  }
+});
+
+test('a newly opened menu does not report off while it computes the current fingerprint', () => {
+  for (const open of [true, false]) {
+    assert.equal(chatChoice(grant, undefined, open, true), null, 'still reading');
+    assert.equal(chatChoice(grant, 'main', open, true), true, 'matches the active bolt');
+    assert.equal(chatChoice(grant, null, open, true), undefined, 'Web Crypto unavailable, not pending');
+    assert.equal(chatChoice(undefined, undefined, open, true), undefined, 'no grant, no menu row');
+  }
+});
+
+test('old saved choices and explicit blank opt-outs outrank changes from another workspace', () => {
+  const channels = { ...grant, excluded: ['pinned-off'] };
+  for (const blank of [true, false, undefined]) {
+    assert.equal(chatChoice(channels, 'pinned-off', true, blank), false);
+    assert.equal(chatChoice({ ...channels, newChats: false }, 'main', true, blank), true);
+    assert.equal(chatChoice(channels, 'child', false, blank), undefined, 'preserve root inheritance');
+  }
+});
 
 test('a shadow row cannot expose the original grant, even if both profiles still exist', () => {
   const resolve = row => channelState(form, mirror, routes(row), provider, model).channel;

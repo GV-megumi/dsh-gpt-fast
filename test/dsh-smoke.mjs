@@ -16,10 +16,42 @@ const load = name => import(pathToFileURL(requireDSH.resolve('@deepseek-ai/' + n
 const { Context } = await load('cordis');
 const { Loader } = await load('cordis-plugin-loader');
 const { agentEvents } = await load('dsh-agent');
+const { SessionDataService, ArraySessionData } = await load('dsh-session-data');
+const { SessionStore } = await load('dsh-session-store');
+const { SessionProjectionRegistry } = await load('dsh-session-projection');
 const { markAgentLoopRequest } = await load('dsh-llm');
 const { SettingsForms } = await load('dsh-settings');
 const { updateVolatile } = await load('cosmokit');
 const ctx = new Context();
+class MemoryData extends SessionDataService {
+  async createData(header) {
+    return new ArraySessionData({ header, inheritedEventCount: 0, events: [] }, this);
+  }
+}
+
+// Real SessionStore, append dispatch and projection registry; the data backend
+// lives entirely in memory and cannot open sessions from the user's profile.
+const detach = [];
+async function open(id, mode = 'create', meta = {}) {
+  const store = ctx.get('sessions');
+  const data = await ctx.get('sessionData').create(id, { cwd: '/work/' + id, ...meta });
+  const session = store.prepare(data, { mode });
+  detach.push(store.enter(session));
+  store.announce(session);
+  await agentEvents(ctx, { id, session }).serial('agent/created', { source: mode === 'create' ? 'startup' : 'resume' });
+  return session;
+}
+const blank = session => ctx.get('sessionProjections').getProjections(session).values.dshGptFastBlank;
+async function firstTurn(session) {
+  const signal = AbortSignal.timeout(5000);
+  session.append('turn/start', { turn: 1 });
+  const expected = { kind: 'enter', messages: [messages[0]], startsRequestSeries: true };
+  const result = await agentEvents(ctx, { id: session.id, session }).waterfall('agent/pre-step', {
+    signal, messages: expected.messages, modelSelection: { provider, model }, turn: 1, step: 1,
+  }, async () => expected);
+  assert.equal(result, expected);
+}
+
 const provider = 'demo', model = 'gpt-6.3-astra';
 const relay = process.argv.includes('--bili');
 const endpoint = 'https://example.invalid/v1/responses';
@@ -174,6 +206,14 @@ try {
   } };
   const config = Config({});
   const settings = settingsFixture(config, providers);
+  const { chatChoice } = createClientState(createPolicy());
+  function showsFast(session) {
+    const eligible = blank(session);
+    return chatChoice(config.channels.get()[provider], sessionKey(provider, session.id), true, eligible) === true;
+  }
+  await ctx.plugin(MemoryData);
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionProjectionRegistry);
   ctx.provide('settings', settings.forms);
   ctx.provide('configEditor', settings.configEditor);
   const root = { id: 'alpha', model: { current: () => ({ provider, model }) } };
@@ -185,38 +225,56 @@ try {
   await loader.await();
   const baseline = await send('alpha');
   const childBaseline = await send('child');
+  const live = await open('live-blank'); // already open at hot installation
+  const old = await open('old');
+  await firstTurn(old);
+  assert.equal(blank(live), undefined);
   const plugin = ctx.plugin({ inject, apply(scope) {
     Object.defineProperty(scope.fiber, 'entry', { value: settings.entry, configurable: true });
-    apply(scope, config);
+    return apply(scope, config);
   } });
   await plugin;
   assert.deepEqual(await send('alpha'), baseline);
   await settings.allow([]);
   assert.deepEqual(await send('alpha'), baseline);
-  // Exercise the registered serial creation listener and the same revisioned
-  // settings path used by a click. No real session data or UI is opened.
-  const open = (id, source = 'startup', patch = {}) => agentEvents(ctx, {
-    id, session: { header: { id, isSeeded: false, ...patch } },
-  }).serial('agent/created', { source });
-  await open('alpha');
-  await open('beta');
+  // Previously unopened, reused live and restored blanks must converge;
+  // neither a real prior turn nor a manual opt-out may be overwritten.
+  await firstTurn(await open('beta'));
+  assert.equal(showsFast(live), false);
   await settings.click('alpha', 'enable');
-  await open('three');
-  await open('beta', 'resume');
+  const three = await open('three');
+  const restoredBlank = await open('restored-blank', 'restore');
+  const fork = await open('fork', 'create', { isSeeded: true });
+  const newChild = await open('new-child', 'create', { origin: 'subagent', parentSession: 'alpha' });
+  const four = await open('four');
   await settings.click('child', 'disable', 'child');
-  await open('four');
-  await open('fork', 'startup', { isSeeded: true });
-  await open('new-child', 'startup', { origin: 'subagent', parentSession: 'alpha' });
+  const before = [old, live, restoredBlank, three, fork, newChild].map(blank);
+  assert.equal(ctx.get('sessionProjections').summaryKeys().has('dshGptFastBlank'), false);
+  assert.deepEqual([old, live, restoredBlank, three, fork, newChild].map(showsFast),
+    [false, true, true, true, false, false], 'preview uses the actual host projection, not just a blank list row');
+  for (const session of [three, four, live, restoredBlank, fork, newChild]) await firstTurn(session);
   const tiers = async ids => {
     const results = [];
     for (const id of ids) results.push((await send(id)).service_tier);
     return results;
   };
+  assert.deepEqual(await tiers(['live-blank', 'restored-blank', 'old']),
+    ['priority', 'priority', undefined], 'other workspaces: live blank / restored blank / used chat');
+  assert.deepEqual(before, [false, true, true, true, false, false], 'only independent blanks preview the default');
+  assert.equal(blank(restoredBlank), false);
   assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'fork', 'new-child']),
-    ['priority', undefined, 'priority', 'priority', undefined, undefined], 'new chat snapshot');
+    ['priority', undefined, 'priority', 'priority', undefined, undefined], 'first turn snapshot');
+  const five = await open('five');
+  const pinnedOff = await open('pinned-off');
+  assert.deepEqual([live, five, pinnedOff].map(showsFast), [true, true, true]);
+  await settings.click('pinned-off', 'disable');
+  assert.deepEqual([live, five, pinnedOff].map(showsFast), [true, false, false]);
   await settings.click('four', 'disable');
-  await open('five');
-  await open('three', 'resume');
+  await firstTurn(five);
+  await settings.click('alpha', 'enable');
+  assert.deepEqual([live, five, pinnedOff].map(showsFast), [true, false, false]);
+  await firstTurn(pinnedOff);
+  assert.deepEqual(await tiers(['pinned-off', 'live-blank']), [undefined, 'priority']);
   assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'five']),
     ['priority', undefined, 'priority', undefined, undefined], 'default off is not retroactive');
   const enabled = [sessionKey(provider, 'alpha')];
@@ -327,13 +385,15 @@ try {
   await settings.allow(enabled);
   assert.deepEqual(await send('child'), inherited);
   await plugin.dispose();
+  assert.equal(blank(live), undefined, 'Fast projection must leave with the plugin');
   if (!relay) assert.equal(globalThis.fetch, capture, 'fetch was not restored');
   assert.deepEqual(await send('alpha'), baseline, 'root still received priority after disable');
   assert.deepEqual(await send('child'), childBaseline, 'child still received priority after disable');
-  assert.equal(calls.length, 42);
+  assert.equal(calls.length, 47);
   console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
     'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {
+  for (const leave of detach) leave();
   await ctx.fiber.dispose();
   Object.defineProperty(globalThis, 'fetch', originalDescriptor);
   await stopRelay?.();

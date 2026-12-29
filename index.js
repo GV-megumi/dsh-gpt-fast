@@ -1,8 +1,9 @@
 import z from '@deepseek-ai/schemastery';
+import { boolean } from 'zod';
 import { createPolicy } from './policy.js';
 import { installPriority, sessionKey } from './request.js';
 
-export const inject = ['llm', 'settings'];
+export const inject = ['llm', 'settings', 'sessionProjections'];
 const { choice, routeEndpoint } = createPolicy();
 
 // Existing grants have no recorded last manual action. Upgrade with no
@@ -66,43 +67,76 @@ export function routeGuard(ctx) {
   };
 }
 
-// Startup also covers forks. Only an unseeded, independent session gets a
-// one-time snapshot. A reused blank, resume, clear or compact is not new.
+// An ordinary fork may have neither a parent ID nor an origin in the UI.
+// Share one host-only header check for the preview and the first-turn write.
+function independent(header, inherited) {
+  return !!header?.id && header.isSeeded === false && inherited === 0 && header.origin == null
+    && header.parentSession == null && (header.delegationDepth ?? 0) === 0;
+}
+
+const flag = boolean();
+export const blankProjection = {
+  key: 'dshGptFastBlank', stateVersion: 1, stateSchema: flag,
+  init: independent,
+  apply: (blank, event) => blank && event.type !== 'turn/start',
+  wire: { viewSchema: flag, view: blank => blank, summary: false },
+};
+
+// Opening or resuming a workspace is not a choice. Sample on the committed
+// first turn, even if assembly subsequently fails before a request is made.
 export function installDefaults(ctx, channels, allowed) {
-  ctx.on('agent/created', async ({ agent, source, signal }) => {
-    const header = agent.session?.header;
-    if (source !== 'startup' || !agent.id || header?.id !== agent.id || header.isSeeded !== false
-        || header.origin != null || header.parentSession != null || header.delegationDepth > 0 || signal?.aborted) return;
+  const pending = new WeakMap();
+  async function snapshot(id) {
     try {
       const candidates = [];
       for (const [provider, channel] of Object.entries(channels())) {
-        if (channel.newChats !== true || !allowed(provider, channel.namespace)) continue;
-        const key = sessionKey(provider, agent.id);
-        if (choice(channel, key) === undefined) candidates.push({ provider, key, namespace: channel.namespace });
+        if (channel.newChats !== true) continue;
+        const key = sessionKey(provider, id);
+        if (choice(channel, key) !== undefined) continue;
+        const permit = allowed(provider, channel.namespace);
+        if (permit) candidates.push({ provider, key, namespace: channel.namespace, permit });
       }
       if (!candidates.length) return;
       // The editor serializes this with user writes. Merge with the latest
       // state inside the lock; never replay a revoked grant or overwrite a click.
       await ctx.get('configEditor').edit(ctx.fiber.entry, current => {
         const next = { ...current.channels };
-        for (const { provider, key, namespace } of candidates) {
+        for (const { provider, key, namespace, permit } of candidates) {
           const channel = next[provider];
-          if (signal?.aborted || channel?.namespace !== namespace || channel.newChats !== true
-              || choice(channel, key) !== undefined || !allowed(provider, namespace)) continue;
+          if (channel?.namespace !== namespace || channel.newChats !== true
+              || choice(channel, key) !== undefined || allowed(provider, namespace) !== permit) continue;
           next[provider] = { ...channel, sessions: [...(channel.sessions ?? []), key] };
         }
         return { ...current, channels: next };
       });
-      // As in SettingsForms.mutate, publish the new revision before first input.
+      // As in SettingsForms.mutate, publish the new revision before preparation.
       ctx.settings.describe({ redactSecrets: true });
     } catch {
-      // An editor failure must not veto agent creation or promote an old chat.
-      ctx.logger?.warn('GPT Fast: could not initialize new chat settings. Check the Fast switch.');
+      // Never veto a turn or fall back to the global default at request time.
+      ctx.logger?.warn('GPT Fast: could not save the first-turn selection. Check the Fast switch.');
     }
+  }
+
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'turn/start' || event.data.turn !== 1 || session.header?.id !== session.id
+        || !independent(session.header, session.inheritedEventCount)) return;
+    pending.set(session, snapshot(session.id));
   });
+  // An abort after turn/start can skip the first pre-step. Wait at the first
+  // step that actually runs on this live Session, even if it is a later turn.
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
+    const session = agent.session;
+    const write = pending.get(session);
+    if (write) {
+      await write;
+      pending.delete(session);
+    }
+    return next();
+  }, { prepend: true });
 }
 
-export function apply(ctx, config) {
+export async function apply(ctx, config) {
+  await ctx.sessionProjections.register(blankProjection);
   ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber));
   // These controls authorize potentially billable priority processing. Keep
   // them user-only, behind Settings' existing access and revision checks.

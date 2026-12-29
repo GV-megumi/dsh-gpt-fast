@@ -6,15 +6,18 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const policy = createPolicy();
     const { choice, manualChoice } = policy;
-    const { providerState, channelState, rootStatus, watchRoutes } = createClientState(policy);
+    const { providerState, channelState, openBlank, chatChoice, rootStatus, watchRoutes } = createClientState(policy);
     const NS = 'dsh-gpt-fast';
     const PI = 'llm-pi-ai';
     const messages = {
       zh: {
         allow: 'Fast 模式',
-        revoke: '关闭会清除此渠道的会话选择和新会话默认值。',
+        revoke: '关闭会清除此渠道的会话选择和空白会话默认值。',
         fast: 'Fast',
-        usage: '本渠道新会话沿用这次选择，旧会话不变。子智能体默认跟随，可能额外收费。',
+        scope: '同步空白会话默认值',
+        usage: '切换也会更新各工作区在本渠道的空白会话默认值。已发送或单独设置过的其他会话不变。子智能体默认跟随，可能额外收费。',
+        blankLoading: 'Fast · 正在读取会话状态…',
+        blankUnknown: 'Fast · 请重新打开会话以同步状态',
         following: 'Fast · 跟随主会话',
         childUsage: '单独切换只影响这个子智能体在当前渠道的请求，可能额外收费。',
         restore: '恢复跟随主会话',
@@ -22,7 +25,7 @@ window.__ModuleLoader__.load({
         retry: 'Fast · 读取失败，重试',
         unknown: 'Fast · 主会话状态未知',
         optOut: '仅为此子智能体关闭 Fast',
-        turnOff: '关闭 Fast 并取消新会话默认开启',
+        turnOff: '关闭本会话 Fast，并将各工作区的空白会话默认设为关闭',
         on: '已开启 Fast 模式',
         saving: '正在保存…',
         failed: 'Fast 设置未能保存，请核对开关状态后重试。',
@@ -31,9 +34,12 @@ window.__ModuleLoader__.load({
       },
       en: {
         allow: 'Fast mode',
-        revoke: 'Turning this off clears chat choices and the new-chat default for this provider.',
+        revoke: 'Turning this off clears chat choices and the blank-chat default for this provider.',
         fast: 'Fast',
-        usage: 'New chats on this provider start with this choice. Existing chats are unchanged. Subagents follow by default. Extra charges may apply.',
+        scope: 'Blank chat default',
+        usage: 'Across workspaces, untouched blank chats follow the last choice on this provider until the first send. Subagents follow by default. Extra charges may apply.',
+        blankLoading: 'Fast · Reading chat status…',
+        blankUnknown: 'Fast · Reopen the chat to sync its status',
         following: 'Fast · Follows main chat',
         childUsage: 'Override Fast only for this subagent on this provider. Extra charges may apply.',
         restore: 'Follow main chat again',
@@ -41,7 +47,7 @@ window.__ModuleLoader__.load({
         retry: 'Fast · Read failed. Retry',
         unknown: 'Fast · Main chat unavailable',
         optOut: 'Turn off Fast for this subagent',
-        turnOff: 'Turn off Fast for this chat and new chats',
+        turnOff: 'Turn off Fast for this chat and the blank chat default across workspaces',
         on: 'Fast mode is on',
         saving: 'Saving…',
         failed: 'Could not save Fast mode. Check the switch and try again.',
@@ -140,19 +146,23 @@ window.__ModuleLoader__.load({
         return { state, mirror, routes, current };
       }
 
-      function useFast({ sessionId, useSession, useSessions }, provider, model) {
+      function useFast({ sessionId, useSession, useSessions, useProjection }, provider, model) {
         const { state, mirror, routes, current } = useSettings();
         const resolved = channelState(state, mirror, routes, provider, model);
         // Failed reads never turn on the bolt. Only a verified grant can be disabled.
         const channel = resolved.channel ?? resolved.saved;
         const key = useSessionKey(provider, sessionId);
-        const own = choice(resolved.channel, key);
         const parent = useSession(s => s.subagent?.address.parentSessionId);
         const root = useSessions(s => mainChat(s.byId, sessionId, parent));
         const child = root !== null;
+        const open = useSession(s => openBlank(s, sessionId));
+        const eligible = useProjection('dshGptFastBlank');
+        const own = chatChoice(resolved.channel, key, !child && open, eligible);
         const follows = child && own === undefined;
-        const read = resolved.channel && root;
-        const selection = useSessions(s => read ? s.projectionsBySession[read]?.values.modelSelection?.next : null);
+        // The normal session stream supplies the flag. An already open chat
+        // can lack the new projection immediately after a hot installation.
+        const read = resolved.channel && key && (own === null ? sessionId : follows && root);
+        const selection = useSessions(s => follows && read ? s.projectionsBySession[read]?.values.modelSelection?.next : null);
         const status = useSessions(s => read ? s.projectionsBySession[read]?.state : null);
         const [failedRead, setFailedRead] = React.useState(null);
         const refresh = React.useCallback(() => {
@@ -162,17 +172,17 @@ window.__ModuleLoader__.load({
         React.useEffect(() => {
           // Only start an unrequested read. The shared cache records errors
           // as a status too; never automatically retry a failed request.
-          if (follows && read && selection === undefined && (status == null || status === 'idle')) refresh();
-        }, [follows, read, selection, status, refresh]);
+          if (read && (own === null || selection === undefined) && (status == null || status === 'idle')) refresh();
+        }, [own, read, selection, status, refresh]);
         const source = selection && channelState(state, mirror, routes, selection.provider, selection.model).channel;
         const sourceKey = useSessionKey(source && selection.provider, read);
         let unknown;
-        const rootState = read && rootStatus(status, failedRead === read, !!selection);
+        const readState = read && rootStatus(status, failedRead === read, !!selection);
         if (resolved.failed) {
           unknown = { retry: directory.retry };
-        } else if (follows && channel && key !== null && (!key || rootState !== 'ready' || (source && !sourceKey))) {
-          const loading = !key || rootState === 'loading' || (source && sourceKey === undefined);
-          unknown = { loading, retry: rootState === 'error' ? refresh : undefined };
+        } else if (own === null || (follows && channel && key !== null && (!key || readState !== 'ready' || (source && !sourceKey)))) {
+          const loading = !key || readState === 'loading' || (source && sourceKey === undefined);
+          unknown = { loading, retry: readState === 'error' ? refresh : undefined };
         }
         const checked = !unknown && (own ?? (choice(source, sourceKey) === true));
         return { state, current, channel, key, checked, child, follows, unknown };
@@ -210,13 +220,14 @@ window.__ModuleLoader__.load({
           h('style', null, style),
           unknown ? h('button', { type: 'button', role: 'menuitem', disabled: !!(unknown.loading || !unknown.retry || pending),
             className: 'gpt-fast-control gpt-fast-menu', onClick: unknown.retry,
-          }, t(unknown.loading ? 'loading' : unknown.retry ? 'retry' : 'unknown')) : h('button', {
+          }, t(unknown.loading ? (child ? 'loading' : 'blankLoading') : unknown.retry ? 'retry' : child ? 'unknown' : 'blankUnknown')) : h('button', {
             ref: toggle, type: 'button', role: 'switch', className: `gpt-fast-control gpt-fast-${menu ? 'menu' : 'card'}`,
             'aria-checked': checked, 'aria-label': label, 'aria-description': hint, 'aria-busy': pending,
             disabled: !!(locked || unavailable), 'aria-disabled': !!(locked || unavailable || pending),
             title: menu ? hint : unavailable, onClick: () => save(change),
           }, menu && h(Bolt, { on: checked }),
           h('span', { className: 'gpt-fast-copy' }, label),
+          menu && !child && !pending && h('span', { className: 'gpt-fast-hint', 'aria-hidden': true }, t('scope')),
           pending && h('span', { role: 'status', className: 'gpt-fast-hint' }, t('saving')),
           h('span', { className: 'gpt-fast-track', 'aria-hidden': true }, h('span', { className: 'gpt-fast-thumb' }))),
           unknown && !unknown.loading && change && h('button', { type: 'button', role: 'menuitem', className: 'gpt-fast-control gpt-fast-menu',
