@@ -1,5 +1,5 @@
 import z from '@deepseek-ai/schemastery';
-import { boolean } from 'zod';
+import { literal } from 'zod';
 import { createPolicy } from './policy.js';
 import { installPriority, sessionKey } from './request.js';
 
@@ -37,8 +37,8 @@ function routeSource(ctx, row) {
   return owner.fiber.effectiveConfig?.providers?.get()?.[row.provider];
 }
 
-// A valid grant yields an opaque permit, stable only while the underlying
-// route is unchanged. Cache no credential values or strong profile references.
+// One validated route, two lifetimes: a single prepared request and a choice
+// being saved for this chat. Neither retains a credential or a strong profile reference.
 export function routeGuard(ctx) {
   const decisions = new Map();
   for (const event of ['llm/adapters-updated', 'credentials/reference-updated', 'credentials/record-updated']) {
@@ -50,7 +50,7 @@ export function routeGuard(ctx) {
       if (!namespace || decision.namespace === namespace) decisions.delete(provider);
     }
   });
-  return (provider, namespace, expected) => {
+  function resolve(provider, namespace) {
     if (!ctx.llm.listProviders().some(row => row.id === provider)) return false;
     const row = ctx.llm.listConfigurableProviders().find(item => item?.provider === provider);
     if (!row || row.error || row.settingsNs !== namespace) return false;
@@ -63,8 +63,27 @@ export function routeGuard(ctx) {
       decision = { namespace, address, endpoint, source: new WeakRef(source), permit: Symbol() };
       decisions.set(provider, decision);
     }
-    return !!decision.endpoint && (expected === undefined || decision.endpoint === expected) && decision.permit;
-  };
+    return decision.endpoint && decision;
+  }
+
+  function requestPermit(provider, namespace, expected) {
+    const route = resolve(provider, namespace);
+    return !!route && (expected === undefined || route.endpoint === expected) && route.permit;
+  }
+
+  // Credential notifications are global. They must invalidate in-flight
+  // requests, but do not by themselves mean this provider was replaced.
+  function captureRoute(provider, namespace) {
+    const initial = resolve(provider, namespace);
+    if (!initial) return;
+    return () => {
+      const current = resolve(provider, namespace);
+      const source = initial.source.deref();
+      return !!current && !!source && source === current.source.deref()
+        && initial.address === current.address && initial.endpoint === current.endpoint;
+    };
+  }
+  return { requestPermit, captureRoute };
 }
 
 // An ordinary fork may have neither a parent ID nor an origin in the UI.
@@ -74,18 +93,25 @@ function independent(header, inherited) {
     && header.parentSession == null && (header.delegationDepth ?? 0) === 0;
 }
 
-const flag = boolean();
+// The host commits turn/start before the editor runs and step/start only
+// after pre-step has waited for it. An abort can skip that barrier entirely.
+const phase = literal([true, 'starting', 'early-end', false]);
 export const blankProjection = {
-  key: 'dshGptFastBlank', stateVersion: 1, stateSchema: flag,
+  key: 'dshGptFastBlank', stateVersion: 3, stateSchema: phase,
   init: independent,
-  apply: (blank, event) => blank && event.type !== 'turn/start',
-  wire: { viewSchema: flag, view: blank => blank, summary: false },
+  apply(state, event) {
+    if (state === 'starting' && event.type === 'turn/end') return 'early-end';
+    if (state === 'early-end' || state === 'starting') return event.type === 'step/start' ? false : state;
+    if (event.type === 'turn/start') return state === true && event.data.turn === 1 ? 'starting' : false;
+    return state;
+  },
+  wire: { viewSchema: phase, view: state => state, summary: false },
 };
 
 // Opening or resuming a workspace is not a choice. Sample on the committed
 // first turn, even if assembly subsequently fails before a request is made.
-export function installDefaults(ctx, channels, allowed) {
-  const pending = new WeakMap();
+export function installDefaults(ctx, channels, captureRoute) {
+  const pending = new Map();
   async function snapshot(id) {
     try {
       const candidates = [];
@@ -93,18 +119,18 @@ export function installDefaults(ctx, channels, allowed) {
         if (channel.newChats !== true) continue;
         const key = sessionKey(provider, id);
         if (choice(channel, key) !== undefined) continue;
-        const permit = allowed(provider, channel.namespace);
-        if (permit) candidates.push({ provider, key, namespace: channel.namespace, permit });
+        const stillCurrent = captureRoute(provider, channel.namespace);
+        if (stillCurrent) candidates.push({ provider, key, namespace: channel.namespace, stillCurrent });
       }
       if (!candidates.length) return;
       // The editor serializes this with user writes. Merge with the latest
       // state inside the lock; never replay a revoked grant or overwrite a click.
       await ctx.get('configEditor').edit(ctx.fiber.entry, current => {
         const next = { ...current.channels };
-        for (const { provider, key, namespace, permit } of candidates) {
+        for (const { provider, key, namespace, stillCurrent } of candidates) {
           const channel = next[provider];
           if (channel?.namespace !== namespace || channel.newChats !== true
-              || choice(channel, key) !== undefined || allowed(provider, namespace) !== permit) continue;
+              || choice(channel, key) !== undefined || !stillCurrent()) continue;
           next[provider] = { ...channel, sessions: [...(channel.sessions ?? []), key] };
         }
         return { ...current, channels: next };
@@ -120,19 +146,20 @@ export function installDefaults(ctx, channels, allowed) {
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'turn/start' || event.data.turn !== 1 || session.header?.id !== session.id
         || !independent(session.header, session.inheritedEventCount)) return;
-    pending.set(session, snapshot(session.id));
+    const id = session.id;
+    const write = snapshot(id);
+    pending.set(id, write);
+    const release = () => { if (pending.get(id) === write) pending.delete(id); };
+    void write.then(release, release);
   });
   // An abort after turn/start can skip the first pre-step. Wait at the first
-  // step that actually runs on this live Session, even if it is a later turn.
+  // step that actually runs, even if it is a later turn.
   ctx.on('agent/pre-step', async ({ agent }, next) => {
-    const session = agent.session;
-    const write = pending.get(session);
-    if (write) {
-      await write;
-      pending.delete(session);
-    }
+    const write = pending.get(agent.session?.id);
+    if (write) await write;
     return next();
   }, { prepend: true });
+  return id => pending.get(id);
 }
 
 export async function apply(ctx, config) {
@@ -141,7 +168,20 @@ export async function apply(ctx, config) {
   // These controls authorize potentially billable priority processing. Keep
   // them user-only, behind Settings' existing access and revision checks.
   const channels = () => config.channels.get();
-  const allowed = routeGuard(ctx);
-  installDefaults(ctx, channels, allowed);
-  installPriority(ctx, channels, allowed);
+  const { captureRoute, requestPermit } = routeGuard(ctx);
+  const waitForChoice = installDefaults(ctx, channels, captureRoute);
+  // The log alone cannot say when an early-ended turn's editor settled.
+  // Owner-only barrier: no configuration, session contents or write capability.
+  ctx.inject(['connection', 'webServer'], scope => {
+    scope.connection.rpc.handle('/dsh-gpt-fast', async (method, id, signal, peer) => {
+      if (peer.principal.kind !== 'owner' || method !== 'settled' || typeof id !== 'string' || !id || id.length > 256) {
+        return { ok: false, error: { code: 'dsh-gpt-fast/invalid', message: 'Invalid Fast status request.', details: {} } };
+      }
+      signal.throwIfAborted();
+      await waitForChoice(id);
+      signal.throwIfAborted();
+      return { ok: true, value: null };
+    });
+  });
+  installPriority(ctx, channels, requestPermit);
 }

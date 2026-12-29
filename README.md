@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）插件。在原生模型菜单里为当前会话开启�
 
 1. 打开 **设置 → 模型**，在已经保存的 **OpenAI Responses** 渠道上点 **编辑**，打开 **Fast 模式**。这个开关即时保存，不随编辑器的「取消」回退。它不会自动开启独立会话的 Fast；已开启 Fast 的主会话派发的子智能体可在这个渠道上跟随。
 2. 在会话中选用该渠道的 GPT 模型（例如 `gpt-6.3-astra`）。点击输入框下方的模型名，在推理等级下方打开 **Fast**。
-3. 模型名旁出现闪电后，下一次符合条件的请求会申请优先处理。关掉会话的 **Fast**，跟随它的子智能体也会停用。关闭渠道的 **Fast 模式** 则清除该渠道所有会话的选择。
+3. 模型名旁的**实心闪电**表示已选择 Fast，下一次符合条件的请求会申请优先处理。**空心闪电**和菜单中的「正在同步」表示设置尚未确认，此时开关暂不可用。关掉会话的 **Fast**，跟随它的子智能体也会停用。关闭渠道的 **Fast 模式** 则清除该渠道所有会话的选择。
 
 ## 跨工作区记住上次选择
 
@@ -15,11 +15,12 @@ DeepSeek Harness（DSH）插件。在原生模型菜单里为当前会话开启�
 例如，在工作区 A 开启 Fast，切到工作区 B，哪怕 B 复用了昨天留下的空白会话，也会显示闪电。B 发出第一条消息后，在 A 关闭 Fast 不会改变 B；如果 B 还没发消息、也没手动切换，B 会一起关闭。
 
 - 首轮对话开始时，各渠道的选择固定下来。之后即使清空、压缩或恢复对话，也不会重新套用默认值。手动在空白会话里开启或关闭 Fast，则立即固定该渠道的选择。普通分叉、侧聊、回退和子智能体不套用空白会话默认值。
+- 如果首轮在第一步前中止，界面会通过 DSH 已认证的只读通道等待该会话的设置保存结束，再刷新状态。此通道仅接受所有者请求，不返回会话内容，不修改设置，也不发送模型请求。
 - 首次安装默认关闭。升级保留已有的默认值和选择。v0.1.4 及更早版本未区分自动开启与手动开启，因此已保存为开的会话仍开启；旧版未记录主会话的单独关闭，尚未发送且无记录的空白会话会跟随默认值。如需固定关闭，请在该会话中关闭一次。已发过消息的会话不受影响。
 - 单独切换子智能体或恢复跟随不会更新默认值。关闭渠道许可会同时清除该渠道的默认值与会话选择。停用插件不主动清除设置。
 - 读取设置失败时不显示旧闪电。渠道归属和设置版本仍可核对时，可在模型菜单重试或关闭 Fast；同名渠道已被覆盖、目录不可用或版本过期时，只提供重试，避免误改原渠道。
 
-**闪电表示已选择 Fast，不是服务端确认。** 服务商或中转渠道可能忽略、拒绝或额外计费。如果渠道不支持，请关闭 Fast 后重试。插件不会自动降级重发。
+**实心闪电不是服务端确认。** 服务商或中转渠道可能忽略、拒绝或额外计费。如果渠道不支持，请关闭 Fast 后重试。插件不会自动降级重发。
 
 ## 子智能体
 
@@ -33,7 +34,7 @@ DeepSeek Harness（DSH）插件。在原生模型菜单里为当前会话开启�
 适用于 DSH `^0.4.0-rc.1`，已在 `0.4.0-rc.1` 上做离线适配器测试。打开 **插件 → 添加插件**，填入 [GitHub Release](https://github.com/GV-megumi/dsh-gpt-fast/releases) 的 `.tgz` 安装包地址：
 
 ```text
-https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.5/dsh-gpt-fast-0.1.5.tgz
+https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.6/dsh-gpt-fast-0.1.6.tgz
 ```
 
 会话指纹需要浏览器的 Web Crypto，请使用桌面客户端、localhost 或 HTTPS 页面。新建渠道请先保存；非 Responses 渠道或非 `gpt-` 模型不会提供会话入口。请勿与接管同一路由的其他 Fast 插件叠加使用。
@@ -42,6 +43,7 @@ https://github.com/GV-megumi/dsh-gpt-fast/releases/download/v0.1.5/dsh-gpt-fast-
 
 - 适配 DSH 原生 pi-ai 的 OpenAI Responses 流式对话。对匹配的请求只在最外层补充优先处理参数 `"service_tier":"priority"`。已有服务等级时不覆盖，不更改模型名、推理等级、工具调用、历史消息或响应流。
 - 每次请求准备时先确认会话已经开启 Fast，再在开始流式处理及发送前核对渠道配置。准备后才开启 Fast 不会加速这次请求。即使名称和地址相同，原地更换凭据引用、切换生效渠道或收到 DSH 凭据更新通知，尚未发送的旧请求也按普通方式继续。新请求重新判断；已经发送的请求不受影响。
+- 首轮保存会话选择时，会再次核对当前渠道及授权。其他渠道的凭据更新不会让本会话丢失选择；实际换了渠道配置、撤销许可或手动关闭时，不会用旧默认值覆盖新设置。
 - DSH 当前没有开放请求体编辑事件。插件在 `agent/request` 获取本次临时许可，在 `llm/stream` 验证 DSH 原生对话标记，并在发送前核对 `llm-pi-ai/request-headers` 的实际地址。主进程只对匹配范围内的 `fetch` POST 补参数，无额外代理端口、认证流程、标记请求头或额外模型请求。停用后包装失效。
 - 支持直连和 `billion-context` 的本机回环转发。仅在转发路径内的协议、主机及路径与当前渠道的 Responses 地址完全一致时添加参数，不改写地址或绕过转发。`/v1/messages` 不在范围内。
 - 默认跳过无会话、辅助用途、非对话、非标准请求体和不匹配的请求。第三方插件直接动态注册的独立渠道无法可靠核对凭据变更，不添加 Fast；这不影响在 DSH 模型设置里配置的兼容中转地址。若未来 DSH 或 SDK 改变请求格式，插件可能不再添加参数。登录、原生重试、工具 ID 回放和流式解析仍归 DSH 处理。
@@ -63,7 +65,7 @@ npm pack --dry-run
 
 ## English
 
-In **Settings → Models**, click **Edit** on a saved OpenAI Responses provider and turn on **Fast mode**. This switch saves immediately, independently of Apply and Cancel. Then click a GPT model name in the composer and toggle **Fast** for this chat. The bolt indicates an opt-in, not a promise of speed. The provider may charge extra, ignore the request or reject it. Turning off provider permission clears that provider's chat selections.
+In **Settings → Models**, click **Edit** on a saved OpenAI Responses provider and turn on **Fast mode**. This switch saves immediately, independently of Apply and Cancel. Then click a GPT model name in the composer and toggle **Fast** for this chat. An outlined bolt means the setting is syncing and the switch is temporarily unavailable. A solid bolt indicates an opt-in, not a promise of speed. The provider may charge extra, ignore the request or reject it. Turning off provider permission clears that provider's chat selections.
 
 Within a DSH profile, each provider remembers the last manual main-chat choice across workspaces and restarts. Untouched independent blank chats, including reused or restored ones, follow it until their first turn. A manual choice in a blank chat takes precedence. Opening a chat never changes the default. Revoking provider permission clears it.
 
@@ -71,6 +73,6 @@ Upgrades preserve saved defaults and opt-ins, including automatic opt-ins from o
 
 Local subagents follow the main chat's current Fast choice on each request, including nested delegations. Both active routes must qualify. An explicit child choice overrides inheritance on that provider until you select **Follow main chat again**, without changing the new-chat default. Ordinary forks, side chats and external agents do not inherit. Priority charges can apply to each child request.
 
-Fast must be on when the request is prepared and still apply to the same provider configuration when sent. Switching credential references at the same URL invalidates pending requests for priority, not the underlying requests. If a settings refresh fails and the active provider cannot be verified, the menu offers only a retry.
+Fast must be on when the request is prepared and still apply to the same provider configuration when sent. A credential update invalidates priority for pending requests, not the underlying requests. Unrelated credential updates no longer discard the first-turn choice for an unchanged provider. If a settings refresh fails and the active provider cannot be verified, the menu offers only a retry.
 
 The plugin adds `service_tier: priority` to eligible native requests without taking over authentication, tools, streaming or retries. It uses a scoped fetch wrapper and stores provider identifiers, defaults and chat fingerprints in DSH settings. No added telemetry or model calls. Install the `.tgz` asset from GitHub Releases.

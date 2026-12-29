@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { blankProjection, Config, installDefaults } from '../index.js';
+import { createClientState } from '../client-state.js';
 import { createPolicy } from '../policy.js';
 import { sessionKey } from '../request.js';
 
 const { choice, manualChoice } = createPolicy();
 const namespace = 'llm-pi-ai';
 const base = { namespace, sessions: [] };
+const nonIndependent = [
+  { isSeeded: true }, { isSeeded: undefined }, { origin: 'side' }, { origin: 'rewind' },
+  { origin: 'subagent' }, { parentSession: 'p' }, { delegationDepth: 2 },
+];
 
 // Simulate the config editor's serialized raw document, including the absence
 // of fields that are present only in the effective schema defaults.
@@ -25,11 +30,15 @@ function fixture(channels = { a: base, b: base }) {
     });
     return queue;
   } };
-  installDefaults({
+  const waitForChoice = installDefaults({
     on(event, fn) { events[event] = fn; },
     fiber: { entry }, get(name) { if (name === 'configEditor') return editor; },
     settings: { describe() {} }, logger: { warn() { state.warnings++; } },
-  }, current, (provider, ns) => provider !== state.blocked && ns === namespace && (state.permit ?? true));
+  }, current, (provider, ns) => {
+    if (provider === state.blocked || ns !== namespace) return;
+    const route = state.route;
+    return () => provider !== state.blocked && route === state.route;
+  });
   const sessions = new Map();
   function session(id, patch) {
     if (!sessions.has(id) || patch) sessions.set(id, { id, inheritedEventCount: 0, header: { id, isSeeded: false, ...patch } });
@@ -54,7 +63,7 @@ function fixture(channels = { a: base, b: base }) {
     state.raw.channels[provider] = manualChoice(current()[provider], { key: sessionKey(provider, id), action, target });
   }
   const read = (id, provider = 'a') => choice(current()[provider], sessionKey(provider, id));
-  return { state, open, begin, step, start, click, read, current };
+  return { state, open, begin, step, start, click, read, current, waitForChoice };
 }
 
 for (const reuse of ['live', 'resume']) {
@@ -147,8 +156,7 @@ test('skip later turns, mere activation, forks, nested agents, side chats and re
   const { state, start, click, open, step } = fixture();
   click('parent', 'enable');
   for (const source of ['clear', 'resume', 'compact', 'startup']) await open(source, source);
-  for (const patch of [{ isSeeded: true }, { isSeeded: undefined }, { origin: 'subagent' }, { origin: 'rewind' },
-    { origin: 'side' }, { parentSession: 'p' }, { delegationDepth: 2 }, { id: 'another' }]) {
+  for (const patch of [...nonIndependent, { id: 'another' }]) {
     await open('excluded', 'startup', patch);
     await start('excluded');
     assert.equal(state.writes, 0, JSON.stringify(patch));
@@ -158,19 +166,60 @@ test('skip later turns, mere activation, forks, nested agents, side chats and re
   assert.equal(state.writes, 0);
 });
 
-test('blank preview is a read-only bit, never inferred from a missing parent or an empty window', () => {
+test('blank preview excludes the same origins as the first-turn write', () => {
   const header = { id: 'B', isSeeded: false };
   const { init, apply, wire } = blankProjection;
   assert.equal(wire.summary, false);
-  for (const patch of [{ isSeeded: true }, { origin: 'side' }, { origin: 'rewind' }, { origin: 'subagent' },
-    { parentSession: 'p' }, { delegationDepth: 1 }]) assert.equal(init({ ...header, ...patch }, 0), false);
+  for (const patch of nonIndependent) assert.equal(init({ ...header, ...patch }, 0), false);
   assert.equal(init(header, 1), false);
   let state = init(header, 0);
   for (const type of ['session/end-seed', 'model/selected']) state = apply(state, { type });
   assert.equal(wire.view(state), true);
-  for (const type of ['turn/start', 'turn/end', 'session/end-seed']) {
+  state = apply(state, { type: 'turn/start', data: { turn: 1 } });
+  assert.equal(wire.view(state), 'starting', 'the editor is still writing');
+  for (const type of ['step/start', 'turn/end', 'session/end-seed', 'turn/start']) {
     state = apply(state, { type });
     assert.equal(wire.view(state), false);
+  }
+});
+
+test('only an independent first turn can wait; an early end is not a commit signal', () => {
+  const { apply, wire } = blankProjection;
+  const first = { type: 'turn/start', data: { turn: 1 } };
+  assert.equal(apply(false, first), false);
+  assert.equal(apply(true, { type: 'turn/start', data: { turn: 2 } }), false);
+  const waiting = apply(true, first);
+  assert.equal(wire.view(apply(waiting, { type: 'agent/inbox/spliced' })), 'starting');
+  const interrupted = apply(waiting, { type: 'turn/end' });
+  assert.equal(wire.view(interrupted), 'early-end');
+  assert.equal(apply(interrupted, { type: 'turn/start', data: { turn: 2 } }), interrupted);
+  for (const beforeStep of [waiting, interrupted]) {
+    const done = apply(beforeStep, { type: 'step/start' });
+    assert.equal(wire.view(done), false);
+    assert.equal(apply(done, first), false);
+  }
+});
+
+test('stopping before pre-step keeps the preview pending until success or failure, even without another turn', async () => {
+  const { chatChoice, SYNCING, UNSELECTED } = createClientState(createPolicy());
+  for (const fail of [false, true]) {
+    const { state, begin, click, current, waitForChoice } = fixture();
+    const gate = Promise.withResolvers();
+    state.beforeCommit = async () => { await gate.promise; if (fail) throw new Error('read-only'); };
+    click('root', 'enable');
+    begin('abort');
+    const flag = blankProjection.apply('starting', { type: 'turn/end' });
+    const preview = settled => chatChoice(current().a, sessionKey('a', 'abort'), 'engaged', flag, settled);
+    assert.equal(preview(false), SYNCING);
+    let completed = false;
+    const waiting = Promise.resolve(waitForChoice('abort')).then(() => { completed = true; });
+    assert.equal(waitForChoice('other'), undefined);
+    await Promise.resolve();
+    assert.equal(completed, false);
+    gate.resolve();
+    await waiting;
+    assert.equal(waitForChoice('abort'), undefined, 'release references after settlement');
+    assert.equal(preview(true), fail ? UNSELECTED : true);
   }
 });
 
@@ -237,8 +286,8 @@ test('late opt-out, deletion, ownership change, or editor failure never enables 
 test('a first-turn snapshot cannot cross a provider replacement at the same name and URL', async () => {
   const { click, start, state, read } = fixture();
   click('root', 'enable');
-  state.permit = Symbol();
-  state.beforeCommit = () => { state.permit = Symbol(); };
+  state.route = Symbol();
+  state.beforeCommit = () => { state.route = Symbol(); };
   await start('during-change');
   state.beforeCommit = undefined;
   await start('after-change');

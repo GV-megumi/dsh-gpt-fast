@@ -6,7 +6,8 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const policy = createPolicy();
     const { choice, manualChoice } = policy;
-    const { providerState, channelState, openBlank, chatChoice, rootStatus, watchRoutes } = createClientState(policy);
+    const { UNSELECTED, WAITING, SYNCING, providerState, channelState, sessionPhase, chatChoice, rootStatus,
+      confirmEarlyEnd, watchRoutes } = createClientState(policy);
     const NS = 'dsh-gpt-fast';
     const PI = 'llm-pi-ai';
     const messages = {
@@ -17,6 +18,7 @@ window.__ModuleLoader__.load({
         scope: '同步空白会话默认值',
         usage: '切换也会更新各工作区在本渠道的空白会话默认值。已发送或单独设置过的其他会话不变。子智能体默认跟随，可能额外收费。',
         blankLoading: 'Fast · 正在读取会话状态…',
+        syncing: 'Fast · 正在同步…',
         blankUnknown: 'Fast · 请重新打开会话以同步状态',
         following: 'Fast · 跟随主会话',
         childUsage: '单独切换只影响这个子智能体在当前渠道的请求，可能额外收费。',
@@ -39,6 +41,7 @@ window.__ModuleLoader__.load({
         scope: 'Blank chat default',
         usage: 'Across workspaces, untouched blank chats follow the last choice on this provider until the first send. Subagents follow by default. Extra charges may apply.',
         blankLoading: 'Fast · Reading chat status…',
+        syncing: 'Fast · Syncing…',
         blankUnknown: 'Fast · Reopen the chat to sync its status',
         following: 'Fast · Follows main chat',
         childUsage: 'Override Fast only for this subagent on this provider. Extra charges may apply.',
@@ -79,9 +82,10 @@ window.__ModuleLoader__.load({
       @media(prefers-reduced-motion:no-preference){.gpt-fast-thumb{transition:transform 120ms ease}}
     `;
 
-    function Bolt({ on, label }) {
+    function Bolt({ on, label, syncing }) {
       return h('svg', {
-        width: 14, height: 14, viewBox: '0 0 16 16', fill: 'currentColor',
+        width: 14, height: 14, viewBox: '0 0 16 16',
+        ...(syncing ? { fill: 'none', stroke: 'currentColor', strokeWidth: 1.25, strokeLinejoin: 'round' } : { fill: 'currentColor' }),
         style: { flex: 'none', color: on ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)' },
         ...(label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': true }),
       }, label && h('title', null, label), h('path', { d: 'M9.3 1a.7.7 0 0 1 1.2.6L9.3 6H13a.7.7 0 0 1 .53 1.15L6.7 15a.7.7 0 0 1-1.2-.6L6.7 10H3a.7.7 0 0 1-.53-1.15z' }));
@@ -146,6 +150,21 @@ window.__ModuleLoader__.load({
         return { state, mirror, routes, current };
       }
 
+      function useEarlyEnd(id) {
+        const [result, setResult] = React.useState(null);
+        const [attempt, retry] = React.useReducer(n => n + 1, 0);
+        React.useEffect(() => {
+          if (!id) return;
+          const controller = new AbortController();
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+          const finish = ok => { if (!controller.signal.aborted) setResult({ id, attempt, ok }); };
+          confirmEarlyEnd(ctx.connection.rpc, settings, id, signal).then(() => finish(true), () => finish(false));
+          return () => controller.abort();
+        }, [id, attempt]);
+        if (!id || result?.id !== id || result.attempt !== attempt) return {};
+        return result.ok ? { settled: true } : { retry };
+      }
+
       function useFast({ sessionId, useSession, useSessions, useProjection }, provider, model) {
         const { state, mirror, routes, current } = useSettings();
         const resolved = channelState(state, mirror, routes, provider, model);
@@ -155,13 +174,16 @@ window.__ModuleLoader__.load({
         const parent = useSession(s => s.subagent?.address.parentSessionId);
         const root = useSessions(s => mainChat(s.byId, sessionId, parent));
         const child = root !== null;
-        const open = useSession(s => openBlank(s, sessionId));
-        const eligible = useProjection('dshGptFastBlank');
-        const own = chatChoice(resolved.channel, key, !child && open, eligible);
-        const follows = child && own === undefined;
+        const phase = useSession(s => sessionPhase(s, sessionId));
+        const eligibility = useProjection('dshGptFastBlank');
+        const early = useEarlyEnd(!child && phase !== 'inactive' && eligibility === 'early-end'
+          && key && resolved.channel?.newChats && choice(resolved.channel, key) === undefined ? sessionId : null);
+        const own = chatChoice(resolved.channel, key, child ? 'inactive' : phase, eligibility, early.settled);
+        const follows = child && own === UNSELECTED;
+        const syncing = resolved.syncing === true || (own === SYNCING && !early.retry);
         // The normal session stream supplies the flag. An already open chat
         // can lack the new projection immediately after a hot installation.
-        const read = resolved.channel && key && (own === null ? sessionId : follows && root);
+        const read = resolved.channel && key && (own === WAITING ? sessionId : follows && root);
         const selection = useSessions(s => follows && read ? s.projectionsBySession[read]?.values.modelSelection?.next : null);
         const status = useSessions(s => read ? s.projectionsBySession[read]?.state : null);
         const [failedRead, setFailedRead] = React.useState(null);
@@ -172,7 +194,7 @@ window.__ModuleLoader__.load({
         React.useEffect(() => {
           // Only start an unrequested read. The shared cache records errors
           // as a status too; never automatically retry a failed request.
-          if (read && (own === null || selection === undefined) && (status == null || status === 'idle')) refresh();
+          if (read && (own === WAITING || selection === undefined) && (status == null || status === 'idle')) refresh();
         }, [own, read, selection, status, refresh]);
         const source = selection && channelState(state, mirror, routes, selection.provider, selection.model).channel;
         const sourceKey = useSessionKey(source && selection.provider, read);
@@ -180,12 +202,14 @@ window.__ModuleLoader__.load({
         const readState = read && rootStatus(status, failedRead === read, !!selection);
         if (resolved.failed) {
           unknown = { retry: directory.retry };
-        } else if (own === null || (follows && channel && key !== null && (!key || readState !== 'ready' || (source && !sourceKey)))) {
+        } else if (early.retry) {
+          unknown = { retry: early.retry };
+        } else if (own === WAITING || (follows && channel && key !== null && (!key || readState !== 'ready' || (source && !sourceKey)))) {
           const loading = !key || readState === 'loading' || (source && sourceKey === undefined);
           unknown = { loading, retry: readState === 'error' ? refresh : undefined };
         }
-        const checked = !unknown && (own ?? (choice(source, sourceKey) === true));
-        return { state, current, channel, key, checked, child, follows, unknown };
+        const checked = !unknown && (own === true || (follows && choice(source, sourceKey) === true));
+        return { state, current, channel, key, checked, child, follows, unknown, syncing };
       }
 
       // All changes go through the host's revision-checked Settings queue.
@@ -259,7 +283,10 @@ window.__ModuleLoader__.load({
         const { directory, sessionId, locked, reportFailure, t } = props;
         const selection = useSource(directory);
         const { provider, model } = selection.current || {};
-        const { state, current, channel, key, checked, child, follows, unknown } = useFast(props, provider, model);
+        const { state, current, channel, key, checked, child, follows, unknown, syncing } = useFast(props, provider, model);
+        if (syncing) return h(React.Fragment, null, h('style', null, style),
+          h('button', { type: 'button', role: 'menuitem', className: 'gpt-fast-control gpt-fast-menu',
+            disabled: true, 'aria-busy': true }, h(Bolt, { syncing: true }), t('syncing')));
         if (!channel && !unknown) return null;
         const target = child ? 'child' : 'chat';
         const action = unknown || checked ? 'disable' : 'enable';
@@ -274,7 +301,8 @@ window.__ModuleLoader__.load({
       }
 
       function ActiveMark(props) {
-        const { checked } = useFast(props, props.provider.id, props.model.id);
+        const { checked, syncing } = useFast(props, props.provider.id, props.model.id);
+        if (syncing) return h(Bolt, { syncing: true, label: props.t('syncing') });
         return checked ? h(Bolt, { on: true, label: props.t('on') }) : null;
       }
 
@@ -308,6 +336,6 @@ window.__ModuleLoader__.load({
       register('conversation.input.model.label', { priority: -10 }, ModelLabel);
     }
 
-    return { inject: ['slots', 'locale', 'configForms', 'modelDirectories', 'sessions', 'remote', 'remote:llm'], apply };
+    return { inject: ['slots', 'locale', 'configForms', 'modelDirectories', 'sessions', 'connection', 'remote', 'remote:llm'], apply };
   },
 });

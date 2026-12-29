@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { apply, Config, inject } from '../index.js';
 import { createClientState } from '../client-state.js';
@@ -23,6 +24,24 @@ const { markAgentLoopRequest } = await load('dsh-llm');
 const { SettingsForms } = await load('dsh-settings');
 const { updateVolatile } = await load('cosmokit');
 const ctx = new Context();
+// Exercise DSH's real authenticated RPC handler with in-memory HTTP streams.
+// The carrier supplies the admitted peer. No HTTP listener or credentials.
+const routes = new Map();
+async function call(channel, method, payload, signal, kind = 'owner') {
+  const route = routes.get(channel);
+  assert.equal(route.auth, 'required');
+  const envelope = { type: 'client-request', rpcId: 'offline', method, payload };
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(envelope))]), {
+    url: `${channel}/${method}`, method: 'POST', headers: { 'content-type': 'application/json' },
+  });
+  const res = Object.assign(new PassThrough(), { writeHead(code) { assert.equal(code, 200); } });
+  signal?.throwIfAborted();
+  await route.handler(req, res, { principal: { kind } });
+  const response = JSON.parse(Buffer.concat(await Array.fromAsync(res)).toString());
+  assert.equal(response.rpcId, 'offline');
+  return response.result;
+}
+
 class MemoryData extends SessionDataService {
   async createData(header) {
     return new ArraySessionData({ header, inheritedEventCount: 0, events: [] }, this);
@@ -42,14 +61,15 @@ async function open(id, mode = 'create', meta = {}) {
   return session;
 }
 const blank = session => ctx.get('sessionProjections').getProjections(session).values.dshGptFastBlank;
-async function firstTurn(session) {
+async function startTurn(session, turn = 1) {
   const signal = AbortSignal.timeout(5000);
-  session.append('turn/start', { turn: 1 });
+  session.append('turn/start', { turn });
   const expected = { kind: 'enter', messages: [messages[0]], startsRequestSeries: true };
   const result = await agentEvents(ctx, { id: session.id, session }).waterfall('agent/pre-step', {
-    signal, messages: expected.messages, modelSelection: { provider, model }, turn: 1, step: 1,
+    signal, messages: expected.messages, modelSelection: { provider, model }, turn, step: 1,
   }, async () => expected);
   assert.equal(result, expected);
+  session.append('step/start', { turn, step: 1 });
 }
 
 const provider = 'demo', model = 'gpt-6.3-astra';
@@ -206,14 +226,22 @@ try {
   } };
   const config = Config({});
   const settings = settingsFixture(config, providers);
-  const { chatChoice } = createClientState(createPolicy());
-  function showsFast(session) {
+  const { chatChoice, sessionPhase, SYNCING, confirmEarlyEnd } = createClientState(createPolicy());
+  function preview(session, running = false) {
     const eligible = blank(session);
-    return chatChoice(config.channels.get()[provider], sessionKey(provider, session.id), true, eligible) === true;
+    const phase = sessionPhase({ sessionId: session.id, openState: 'open', blank: !running, running }, session.id);
+    return chatChoice(config.channels.get()[provider], sessionKey(provider, session.id), phase, eligible);
   }
+  const showsFast = session => preview(session) === true;
   await ctx.plugin(MemoryData);
   await ctx.plugin(SessionStore);
   await ctx.plugin(SessionProjectionRegistry);
+  ctx.provide('webServer', { register(route) {
+    routes.set(route.path, route);
+    return () => { routes.delete(route.path); };
+  } });
+  const connection = await load('dsh-client-connection');
+  await ctx.plugin({ apply: connection.apply, inject: connection.inject });
   ctx.provide('settings', settings.forms);
   ctx.provide('configEditor', settings.configEditor);
   const root = { id: 'alpha', model: { current: () => ({ provider, model }) } };
@@ -227,7 +255,7 @@ try {
   const childBaseline = await send('child');
   const live = await open('live-blank'); // already open at hot installation
   const old = await open('old');
-  await firstTurn(old);
+  await startTurn(old);
   assert.equal(blank(live), undefined);
   const plugin = ctx.plugin({ inject, apply(scope) {
     Object.defineProperty(scope.fiber, 'entry', { value: settings.entry, configurable: true });
@@ -239,9 +267,84 @@ try {
   assert.deepEqual(await send('alpha'), baseline);
   // Previously unopened, reused live and restored blanks must converge;
   // neither a real prior turn nor a manual opt-out may be overwritten.
-  await firstTurn(await open('beta'));
+  await startTurn(await open('beta'));
   assert.equal(showsFast(live), false);
   await settings.click('alpha', 'enable');
+  // An interrupted first turn can end without a pre-step or another event.
+  // Check the read-only barrier and the actual refreshed selection, not a timer.
+  {
+    const route = '/dsh-gpt-fast';
+    const session = await open('stop-before-step');
+    const { id } = session;
+    const signal = AbortSignal.timeout(5000);
+    assert.equal((await call(route, 'settled', id, signal, 'guest')).ok, false);
+    assert.equal((await call(route, 'change', id, signal)).ok, false);
+    assert.equal((await call(route, 'settled', {}, signal)).ok, false);
+    const edit = settings.configEditor.edit;
+    const gate = Promise.withResolvers();
+    settings.configEditor.edit = async (...args) => { await gate.promise; return edit(...args); };
+    let refreshed = false;
+    const mirror = { getSnapshot: () => ({ error: null }), async ensure(options) {
+      assert.equal(options.refresh, true);
+      assert.equal(showsFast(session), true);
+      refreshed = true;
+    } };
+    session.append('turn/start', { turn: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } });
+    const waiting = confirmEarlyEnd({ call }, mirror, id, signal);
+    try {
+      assert.equal(blank(session), 'early-end');
+      assert.equal(preview(session), SYNCING);
+      assert.deepEqual(await call(route, 'settled', 'unrelated', signal), { ok: true, value: null });
+      assert.equal(refreshed, false);
+    } finally {
+      settings.configEditor.edit = edit;
+      gate.resolve();
+      await waiting;
+    }
+    assert.equal(refreshed, true);
+    assert.equal(showsFast(session), true);
+    await startTurn(session, 2);
+    assert.equal(blank(session), false);
+    assert.equal((await send(id)).service_tier, 'priority');
+  }
+  // A credential broadcast invalidates a prepared request, not the chat's
+  // first-turn selection. Exercise the real editor wait and the next turn.
+  for (const [name, event, subject] of [
+    ['control'], ['record', 'credentials/record-updated', 'other:account'],
+    ['reference', 'credentials/reference-updated', 'OTHER_FIXTURE'],
+  ]) {
+    const session = await open('delayed-' + name);
+    assert.equal(preview(session), true);
+    assert.equal(preview(session, true), SYNCING, 'local send before turn/start');
+    const gate = Promise.withResolvers();
+    const edit = settings.configEditor.edit;
+    let pending = false;
+    settings.configEditor.edit = async (...args) => {
+      pending = true;
+      await gate.promise;
+      return edit(...args);
+    };
+    const started = startTurn(session);
+    try {
+      assert.equal(pending, true);
+      assert.equal(blank(session), 'starting');
+      assert.equal(preview(session, true), SYNCING, 'the first-turn editor is still pending');
+      if (event) ctx.emit(event, subject);
+    } finally {
+      settings.configEditor.edit = edit;
+      gate.resolve();
+      await started;
+    }
+    assert.equal(blank(session), false);
+    assert.equal(preview(session, true), true, 'saved before the first request');
+    const first = await send(session.id);
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    await startTurn(session, 2);
+    const second = await send(session.id);
+    assert.deepEqual([first.service_tier, second.service_tier], ['priority', 'priority'], name);
+  }
   const three = await open('three');
   const restoredBlank = await open('restored-blank', 'restore');
   const fork = await open('fork', 'create', { isSeeded: true });
@@ -252,7 +355,7 @@ try {
   assert.equal(ctx.get('sessionProjections').summaryKeys().has('dshGptFastBlank'), false);
   assert.deepEqual([old, live, restoredBlank, three, fork, newChild].map(showsFast),
     [false, true, true, true, false, false], 'preview uses the actual host projection, not just a blank list row');
-  for (const session of [three, four, live, restoredBlank, fork, newChild]) await firstTurn(session);
+  for (const session of [three, four, live, restoredBlank, fork, newChild]) await startTurn(session);
   const tiers = async ids => {
     const results = [];
     for (const id of ids) results.push((await send(id)).service_tier);
@@ -270,10 +373,10 @@ try {
   await settings.click('pinned-off', 'disable');
   assert.deepEqual([live, five, pinnedOff].map(showsFast), [true, false, false]);
   await settings.click('four', 'disable');
-  await firstTurn(five);
+  await startTurn(five);
   await settings.click('alpha', 'enable');
   assert.deepEqual([live, five, pinnedOff].map(showsFast), [true, false, false]);
-  await firstTurn(pinnedOff);
+  await startTurn(pinnedOff);
   assert.deepEqual(await tiers(['pinned-off', 'live-blank']), [undefined, 'priority']);
   assert.deepEqual(await tiers(['alpha', 'beta', 'three', 'four', 'five']),
     ['priority', undefined, 'priority', undefined, undefined], 'default off is not retroactive');
@@ -385,11 +488,12 @@ try {
   await settings.allow(enabled);
   assert.deepEqual(await send('child'), inherited);
   await plugin.dispose();
+  assert.equal(routes.has('/dsh-gpt-fast'), false, 'the barrier must leave with the plugin');
   assert.equal(blank(live), undefined, 'Fast projection must leave with the plugin');
   if (!relay) assert.equal(globalThis.fetch, capture, 'fetch was not restored');
   assert.deepEqual(await send('alpha'), baseline, 'root still received priority after disable');
   assert.deepEqual(await send('child'), childBaseline, 'child still received priority after disable');
-  assert.equal(calls.length, 47);
+  assert.equal(calls.length, 54);
   console.log('DSH settings + adapter OK:', relay ? 'billion-context' : 'direct',
     'tiers:', calls.map(body => body.service_tier ?? '-').join(' '), 'call_id lengths:', ids.map(x => x.length));
 } finally {

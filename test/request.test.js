@@ -62,7 +62,8 @@ function fixture(t) {
     return init;
   };
   const runtime = { fetch: original };
-  installPriority(ctx, () => state.channels, routeGuard(ctx), runtime);
+  const { requestPermit, captureRoute } = routeGuard(ctx);
+  installPriority(ctx, () => state.channels, requestPermit, runtime);
   const dispose = () => disposers.splice(0).reverse().forEach(stop => stop());
   t.after(dispose);
   const stream = (input, produce) => {
@@ -86,7 +87,7 @@ function fixture(t) {
     }));
     return result[0];
   }
-  return { runtime, state, captured, hooks, stream, prepare, send, dispose, original };
+  return { runtime, state, captured, hooks, stream, prepare, send, dispose, original, requestPermit, captureRoute };
 }
 
 test('default off; a provider grant alone never enables a chat; revocation is live', async t => {
@@ -297,6 +298,35 @@ test('enabling Fast after preparation never upgrades an outstanding request, inc
   }
 });
 
+test('broadcasts retire prepared requests, not a first-turn choice on the same route', t => {
+  const { hooks, requestPermit, captureRoute } = fixture(t);
+  const sameRoute = captureRoute(provider, namespace);
+  for (const [event, subject] of [['credentials/record-updated', 'other:account'],
+    ['credentials/reference-updated', 'OTHER_FIXTURE'], ['llm/adapters-updated'],
+    ['settings/document-updated', namespace], ['llm/models-updated', provider]]) {
+    const before = requestPermit(provider, namespace);
+    hooks[event](subject);
+    assert.equal(sameRoute(), true, event);
+    assert.notEqual(requestPermit(provider, namespace), before, event);
+  }
+});
+
+test('queued choices reject a changed owner, source, path, endpoint, protocol or inactive channel', t => {
+  for (const change of [state => { state.row.settingsNs = 'shadow'; },
+    state => { state.profile = { ...state.profile, apiKeyEnv: 'SECOND_FIXTURE' }; },
+    state => { state.row.settingsPath = ['providers', 'wrong']; },
+    state => { state.row.defaultBaseURL = 'https://other.invalid/v1'; },
+    state => { state.profile.baseURL = 'https://other.invalid/v1'; },
+    state => { state.profile.api = 'other'; }, state => { state.dormant = true; }]) {
+    const { hooks, state, captureRoute } = fixture(t);
+    const sameRoute = captureRoute(provider, namespace);
+    assert.equal(sameRoute(), true);
+    change(state);
+    hooks['credentials/record-updated']('other:account');
+    assert.equal(sameRoute(), false, String(change));
+  }
+});
+
 test('in-place provider or credential changes invalidate only the pending attempt, including before fetch', async t => {
   for (const [event, ...args] of [['settings/document-updated', namespace, 3],
     ['credentials/reference-updated', 'TEST_FIXTURE'], ['credentials/record-updated', 'fixture']]) {
@@ -368,7 +398,7 @@ test('validate current row ownership and protocol; settings failures preserve no
 
 test('only the built-in OpenAI provider can inherit the catalog protocol', () => {
   const row = { options: { id: 'row', name: '@deepseek-ai/dsh-llm-pi-ai/provider', config: {} }, fiber: {} };
-  const allowed = routeGuard({ on() {}, get: () => ({ entries: () => [row] }),
+  const { requestPermit: allowed } = routeGuard({ on() {}, get: () => ({ entries: () => [row] }),
     llm: { listProviders: () => [{ id: 'openai' }, { id: 'other' }], listConfigurableProviders: () => [
     { provider: 'openai', settingsNs: 'row', settingsPath: [], defaultBaseURL: 'https://api.openai.com/v1' },
     { provider: 'other', settingsNs: 'row', settingsPath: [] },

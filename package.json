@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-fast",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Choose priority processing for GPT chats and their local subagents in the native DeepSeek Harness model menu.",
   "author": "GV-megumi",
   "license": "MIT",
@@ -28,6 +28,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-model-selection",
